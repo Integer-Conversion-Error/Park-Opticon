@@ -30,7 +30,6 @@ import {
   getParkingSpotStatus,
   isReportVisible,
   loadReports,
-  loadSettings,
   saveReports,
 } from '../services/localStore';
 import { api, apiAvailable, apiConfigured, normalizeFeed } from '../services/api';
@@ -39,7 +38,7 @@ import { useAppModal } from '../components/AppModal';
 import { getFastLocation } from '../services/locationService';
 import { registerForPushNotifications } from '../services/pushNotifications';
 import { canVerifyReport, VERIFICATION_RADIUS_METERS } from '../services/geo';
-import { normalizeNotificationRadius } from '../services/notificationSettings';
+import { loadCachedSettings, reconcileSettings } from '../services/settingsSync';
 import { getMapConfigurationError } from '../services/mapConfiguration';
 import { reconcileParkingSession, resolveParkingSessionForEnd } from '../services/parkingSession';
 
@@ -333,9 +332,10 @@ function ReadyMapScreen({ navigation }) {
         latitude: position.coords.latitude,
         longitude: position.coords.longitude,
         accuracy: position.coords.accuracy,
+        timestamp: position.timestamp,
       };
       setLocation(nextLocation);
-      setLocationUpdatedAt(Date.now());
+      setLocationUpdatedAt(Number.isFinite(position.timestamp) ? position.timestamp : 0);
       setLocationError('');
       mapRef.current?.animateToRegion({ ...nextLocation, latitudeDelta: 0.012, longitudeDelta: 0.012 }, 700);
     } catch (error) {
@@ -359,21 +359,20 @@ function ReadyMapScreen({ navigation }) {
       if (!mounted || refreshing || (AppState.currentState && AppState.currentState !== 'active')) return;
       refreshing = true;
 
+      loadCachedSettings().then((cached) => {
+        if (mounted) setSettings(cached);
+        return reconcileSettings();
+      }).then((reconciled) => {
+        if (mounted) setSettings(reconciled);
+      }).catch(() => {});
+
       return Promise.all([
-        loadSettings(),
-        apiAvailable() ? api.preferences().then((remote) => ({
-          notificationsEnabled: remote.notifications_enabled,
-          notificationRadiusMeters: normalizeNotificationRadius(remote.notification_radius_meters),
-          askAboutEnforcementAfterParking: remote.ask_about_enforcement_after_parking,
-          announceOpenSpotAfterUnparking: remote.announce_open_spot_after_unparking,
-        })).catch(() => null) : Promise.resolve(null),
         apiAvailable() && location ? api.nearby(location.latitude, location.longitude, settings.notificationRadiusMeters).then(normalizeFeed) : loadReports(),
         getPrivateSession(),
         apiAvailable() ? api.activeSession().catch(() => null) : Promise.resolve(null),
         apiAvailable() ? api.notifications().catch(() => null) : Promise.resolve(null),
-      ]).then(([localSettings, remoteSettings, storedReports, storedSession, remoteSessionState, notificationResponse]) => {
+      ]).then(([storedReports, storedSession, remoteSessionState, notificationResponse]) => {
         if (!mounted) return;
-        setSettings(remoteSettings || localSettings);
         setReports(storedReports);
         const hydratedSession = reconcileParkingSession(storedSession, remoteSessionState);
         if (!finishingSessionRef.current && (!sessionHydratedRef.current || activeSessionRef.current !== hydratedSession?.id)) {

@@ -49,6 +49,7 @@ func (w *ExpiryChecker) run() {
 
 func (w *ExpiryChecker) cleanupPrivateData() {
 	statements := []string{
+		`DELETE FROM request_rate_limits WHERE expires_at < CURRENT_TIMESTAMP`,
 		`DELETE FROM parking_sessions WHERE is_active = false AND ended_at < CURRENT_TIMESTAMP - INTERVAL '30 days'`,
 		`DELETE FROM notifications WHERE created_at < CURRENT_TIMESTAMP - INTERVAL '30 days' AND (read_at IS NOT NULL OR status = 'read')`,
 		`DELETE FROM account_tokens WHERE expires_at < CURRENT_TIMESTAMP OR used_at < CURRENT_TIMESTAMP - INTERVAL '7 days'`,

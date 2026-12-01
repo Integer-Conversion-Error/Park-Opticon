@@ -1,0 +1,5 @@
+# Set PARKOPTICON_DOMAIN to the public API hostname in the Caddy service's
+# environment. DNS must point at this host and ports 80 and 443 must be open.
+{$PARKOPTICON_DOMAIN} {
+	reverse_proxy 127.0.0.1:8080
+}

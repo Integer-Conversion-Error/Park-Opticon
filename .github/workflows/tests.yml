@@ -53,3 +53,8 @@ jobs:
         working-directory: backend
       - run: go vet ./...
         working-directory: backend
+      - name: Test production health checks
+        working-directory: backend
+        run: bash scripts/test-check-production.sh
+        env:
+          TEST_HEALTH_DATABASE_URL: postgres://postgres:spatial-tests@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/parkopticon_tests?sslmode=disable

@@ -25,7 +25,7 @@ func NewEnforcementHandler(db *sqlx.DB) *EnforcementHandler {
 type CreateEnforcementAlertRequest struct {
 	Latitude        float64  `json:"latitude" binding:"required"`
 	Longitude       float64  `json:"longitude" binding:"required"`
-	AccuracyMeters  *float64 `json:"accuracy_meters,omitempty"`
+	AccuracyMeters  *float64 `json:"accuracy_meters"`
 	Address         *string  `json:"address"`
 	StreetName      *string  `json:"street_name"`
 	EnforcementType string   `json:"enforcement_type" binding:"required,oneof=ticketing chalking"`
@@ -52,7 +52,7 @@ func (h *EnforcementHandler) CreateEnforcementAlert(c *gin.Context) {
 	}
 	req.Description = strings.TrimSpace(req.Description)
 
-	if req.AccuracyMeters != nil && (math.IsNaN(*req.AccuracyMeters) || math.IsInf(*req.AccuracyMeters, 0) || *req.AccuracyMeters < 0 || *req.AccuracyMeters > 50) {
+	if req.AccuracyMeters == nil || math.IsNaN(*req.AccuracyMeters) || math.IsInf(*req.AccuracyMeters, 0) || *req.AccuracyMeters < 0 || *req.AccuracyMeters > 50 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Report GPS accuracy must be within 50 meters"})
 		return
 	}

@@ -1,67 +1,46 @@
 package middleware
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jmoiron/sqlx"
 	"github.com/solace-esadnkaya/parkopticon-backend/internal/config"
 )
 
 const requestIDHeader = "X-Request-ID"
 
-type rateWindow struct {
-	startedAt time.Time
-	count     int
+// postgresRateLimiter applies the same quota across all API processes. The
+// database clock defines each window, and an atomic upsert prevents races.
+type postgresRateLimiter struct{ db *sqlx.DB }
+
+func (l postgresRateLimiter) allow(ctx context.Context, key string, limit int, window time.Duration) (bool, time.Duration, error) {
+	hash := sha256.Sum256([]byte(key))
+	var count int
+	var remaining float64
+	err := l.db.QueryRowContext(ctx, `
+		INSERT INTO request_rate_limits (key_hash, window_started_at, expires_at, request_count)
+		VALUES ($1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + ($2 * INTERVAL '1 second'), 1)
+		ON CONFLICT (key_hash) DO UPDATE SET
+			window_started_at = CASE WHEN request_rate_limits.expires_at <= CURRENT_TIMESTAMP THEN CURRENT_TIMESTAMP ELSE request_rate_limits.window_started_at END,
+			expires_at = CASE WHEN request_rate_limits.expires_at <= CURRENT_TIMESTAMP THEN CURRENT_TIMESTAMP + ($2 * INTERVAL '1 second') ELSE request_rate_limits.expires_at END,
+			request_count = CASE WHEN request_rate_limits.expires_at <= CURRENT_TIMESTAMP THEN 1 ELSE LEAST(request_rate_limits.request_count + 1, $3 + 1) END
+		RETURNING request_count, EXTRACT(EPOCH FROM (expires_at - CURRENT_TIMESTAMP))`,
+		hex.EncodeToString(hash[:]), window.Seconds(), limit).Scan(&count, &remaining)
+	return count <= limit, time.Duration(remaining * float64(time.Second)), err
 }
 
-type requestRateLimiter struct {
-	mu       sync.Mutex
-	entries  map[string]rateWindow
-	maxItems int
-}
-
-func newRequestRateLimiter(maxItems int) *requestRateLimiter {
-	return &requestRateLimiter{entries: make(map[string]rateWindow), maxItems: maxItems}
-}
-
-func (l *requestRateLimiter) allow(key string, limit int, window time.Duration) (bool, time.Duration) {
-	now := time.Now()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if len(l.entries) >= l.maxItems {
-		for existingKey, item := range l.entries {
-			if now.Sub(item.startedAt) >= window {
-				delete(l.entries, existingKey)
-			}
-		}
-		if len(l.entries) >= l.maxItems {
-			return false, window
-		}
-	}
-
-	item, exists := l.entries[key]
-	if !exists || now.Sub(item.startedAt) >= window {
-		l.entries[key] = rateWindow{startedAt: now, count: 1}
-		return true, 0
-	}
-	if item.count >= limit {
-		return false, window - now.Sub(item.startedAt)
-	}
-	item.count++
-	l.entries[key] = item
-	return true, 0
-}
-
-func RequestSecurity(cfg *config.Config) gin.HandlerFunc {
-	limiter := newRequestRateLimiter(10000)
+func RequestSecurity(cfg *config.Config, db *sqlx.DB) gin.HandlerFunc {
+	limiter := postgresRateLimiter{db: db}
 
 	return func(c *gin.Context) {
 		requestID := strings.TrimSpace(c.GetHeader(requestIDHeader))
@@ -85,10 +64,25 @@ func RequestSecurity(cfg *config.Config) gin.HandlerFunc {
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, cfg.Server.MaxBodyBytes)
 		}
 
+		// Health checks have their own database probe and should not consume a
+		// client's normal quota or fail due to the rate-limiter table.
+		if c.Request.URL.Path == "/health" {
+			c.Next()
+			return
+		}
 		limit, window := rateLimitForRequest(c, cfg)
 		key := c.ClientIP() + ":" + rateLimitBucket(c)
-		if allowed, retryAfter := limiter.allow(key, limit, window); !allowed {
-			seconds := int(retryAfter.Seconds())
+		ctx, cancel := context.WithTimeout(c.Request.Context(), time.Second)
+		allowed, retryAfter, err := limiter.allow(ctx, key, limit, window)
+		cancel()
+		if err != nil {
+			log.Printf("rate limiter unavailable: %v", err)
+			Error(c, http.StatusServiceUnavailable, "rate_limit_unavailable", "Service temporarily unavailable")
+			c.Abort()
+			return
+		}
+		if !allowed {
+			seconds := int(math.Ceil(retryAfter.Seconds()))
 			if seconds < 1 {
 				seconds = 1
 			}
@@ -133,7 +127,7 @@ func rateLimitBucket(c *gin.Context) string {
 		return "auth"
 	case strings.HasPrefix(path, "/api/v1/admin"):
 		return "admin"
-	case strings.Contains(path, "/parking-spots") || strings.Contains(path, "/enforcement-alerts"):
+	case c.Request.Method == http.MethodPost && (strings.Contains(path, "/parking-spots") || strings.Contains(path, "/enforcement-alerts")):
 		return "reports"
 	default:
 		return "default"

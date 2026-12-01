@@ -1,14 +1,17 @@
 import {
-  clearTokens,
+  clearTokensForSession,
   getAccessToken,
   getRefreshToken,
+  getSessionGeneration,
+  saveRefreshedTokens,
   saveTokens,
 } from './secureStorage';
 import { emitSignedOut } from './authEvents';
+import { clearAccountSettings } from './accountSettingsStorage';
 
 const configuredBaseURL = process.env.EXPO_PUBLIC_API_URL;
 const API_BASE_URL = configuredBaseURL ? configuredBaseURL.replace(/\/$/, '') : '';
-let refreshPromise = null;
+const refreshPromises = new Map();
 let guestMode = false;
 
 export class ApiError extends Error {
@@ -37,7 +40,24 @@ const parseError = async (response) => {
   return new ApiError(message || `Request failed (${response.status})`, response.status, code);
 };
 
-const request = async (path, options = {}, allowRefresh = true) => {
+export const tokenUserId = (token) => {
+  try {
+    const encoded = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let bits = 0; let value = 0; let decoded = '';
+    for (const character of encoded) {
+      const digit = alphabet.indexOf(character);
+      if (digit < 0) break;
+      value = (value << 6) | digit; bits += 6;
+      if (bits >= 8) { bits -= 8; decoded += String.fromCharCode((value >> bits) & 255); }
+    }
+    return JSON.parse(decoded).user_id;
+  } catch { return null; }
+};
+
+const accountChanged = () => new ApiError('The signed-in account changed.', 0, 'account_changed');
+
+const request = async (path, options = {}, allowRefresh = true, expectedUserId = null, expectedGeneration = null) => {
   if (!apiConfigured) {
     throw new ApiError('This build has no backend address. Configure EXPO_PUBLIC_API_URL and rebuild to complete sign-in.', 0, 'api_not_configured');
   }
@@ -46,22 +66,27 @@ const request = async (path, options = {}, allowRefresh = true) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
   const headers = { Accept: 'application/json', ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) };
-  const accessToken = await getAccessToken();
-  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+  const generation = expectedGeneration ?? getSessionGeneration();
 
   try {
+    const accessToken = await getAccessToken();
+    if (generation !== getSessionGeneration() || (expectedUserId && (!accessToken || tokenUserId(accessToken) !== expectedUserId))) throw accountChanged();
+    if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
     const response = await fetch(`${API_BASE_URL}${path}`, {
       ...options,
       headers,
       signal: controller.signal,
     });
+    if (generation !== getSessionGeneration()) throw accountChanged();
     if (response.status === 401 && allowRefresh && !path.includes('/auth/refresh')) {
-      await refreshAccessToken();
-      return request(path, options, false);
+      await refreshAccessToken(generation, accessToken);
+      return request(path, options, false, expectedUserId, generation);
     }
     if (!response.ok) throw await parseError(response);
     if (response.status === 204) return null;
-    return response.json();
+    const payload = await response.json();
+    if (generation !== getSessionGeneration()) throw accountChanged();
+    return payload;
   } catch (error) {
     if (error?.name === 'AbortError') throw new ApiError('The request timed out. Check your connection and try again.', 0, 'timeout');
     throw error;
@@ -70,29 +95,43 @@ const request = async (path, options = {}, allowRefresh = true) => {
   }
 };
 
-const refreshAccessToken = async () => {
-  if (!refreshPromise) {
-    refreshPromise = (async () => {
+const refreshAccessToken = async (generation, failedAccessToken) => {
+  if (generation !== getSessionGeneration()) throw accountChanged();
+  if (!refreshPromises.has(generation)) {
+    const pending = (async () => {
+      const currentAccessToken = await getAccessToken();
+      if (generation !== getSessionGeneration()) throw accountChanged();
+      // Another request may already have rotated this session's tokens.
+      if (currentAccessToken !== failedAccessToken) return;
       const refreshToken = await getRefreshToken();
-      if (!refreshToken) throw new ApiError('Your session has expired.', 401, 'session_expired');
-      const response = await request('/api/v1/auth/refresh', {
-        method: 'POST',
-        body: JSON.stringify({ refresh_token: refreshToken }),
-      }, false);
-      await saveTokens(response);
-      return response;
-    })().catch(async (error) => {
-      await clearTokens();
-      emitSignedOut();
-      throw error;
-    }).finally(() => {
-      refreshPromise = null;
-    });
+      if (generation !== getSessionGeneration()) throw accountChanged();
+      try {
+        if (!refreshToken) throw new ApiError('Your session has expired.', 401, 'session_expired');
+        const response = await request('/api/v1/auth/refresh', {
+          method: 'POST',
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        }, false, null, generation);
+        if (!await saveRefreshedTokens(response, generation, refreshToken)) throw accountChanged();
+        return response;
+      } catch (error) {
+        if (generation !== getSessionGeneration()) throw accountChanged();
+        if (error?.status === 401 || error?.status === 403) {
+          const clearedGeneration = await clearTokensForSession(generation, refreshToken);
+          if (clearedGeneration !== null && clearedGeneration === getSessionGeneration()) emitSignedOut();
+          else throw accountChanged();
+        }
+        throw error;
+      }
+    })();
+    refreshPromises.set(generation, pending);
+    pending.finally(() => { if (refreshPromises.get(generation) === pending) refreshPromises.delete(generation); }).catch(() => {});
   }
-  return refreshPromise;
+  return refreshPromises.get(generation);
 };
 
 export const api = {
+  requestPasswordReset: (email) => request('/api/v1/auth/password-reset/request', { method: 'POST', body: JSON.stringify({ email }) }, false),
+  confirmPasswordReset: (payload) => request('/api/v1/auth/password-reset/confirm', { method: 'POST', body: JSON.stringify(payload) }, false),
   register: async (payload) => {
     const response = await request('/api/v1/auth/register', { method: 'POST', body: JSON.stringify(payload) }, false);
     await saveTokens(response);
@@ -116,29 +155,47 @@ export const api = {
     return response;
   },
   logout: async () => {
+    const generation = getSessionGeneration();
     try {
       const refreshToken = await getRefreshToken();
       await request('/api/v1/auth/logout', {
         method: 'POST',
         body: JSON.stringify({ refresh_token: refreshToken }),
-      }, false);
+      }, false, null, generation);
     } finally {
-      await clearTokens();
+      const cleared = await clearTokensForSession(generation);
+      if (cleared === null || cleared !== getSessionGeneration()) throw accountChanged();
     }
+  },
+  logoutAll: async () => {
+    const generation = getSessionGeneration();
+    await request('/api/v1/auth/logout-all', { method: 'POST' }, true, null, generation);
+    const cleared = await clearTokensForSession(generation);
+    if (cleared === null || cleared !== getSessionGeneration()) throw accountChanged();
+  },
+  deleteAccount: async (reauthenticationToken) => {
+    const generation = getSessionGeneration();
+    const accountId = tokenUserId(await getAccessToken());
+    if (generation !== getSessionGeneration() || !accountId) throw accountChanged();
+    await request('/api/v1/profile', { method: 'DELETE', body: JSON.stringify({ reauthentication_token: reauthenticationToken }) }, true, null, generation);
+    const cleared = await clearTokensForSession(generation);
+    if (cleared === null || cleared !== getSessionGeneration()) throw accountChanged();
+    await clearAccountSettings(accountId);
+    if (cleared !== getSessionGeneration()) throw accountChanged();
   },
   identities: () => request('/api/v1/auth/identities'),
   reauthenticate: (payload) => request('/api/v1/auth/reauthenticate', {
     method: 'POST',
     body: JSON.stringify(payload),
-  }, false),
+  }),
   linkIdentity: (payload) => request('/api/v1/auth/identities', {
     method: 'POST',
     body: JSON.stringify(payload),
   }, false),
   profile: () => request('/api/v1/profile'),
   communityImpact: () => request('/api/v1/profile/community-impact'),
-  preferences: () => request('/api/v1/profile/preferences'),
-  updatePreferences: (payload) => request('/api/v1/profile/preferences', { method: 'PATCH', body: JSON.stringify(payload) }),
+  preferences: (expectedUserId) => request('/api/v1/profile/preferences', {}, true, expectedUserId),
+  updatePreferences: (payload, expectedUserId) => request('/api/v1/profile/preferences', { method: 'PATCH', body: JSON.stringify(payload) }, true, expectedUserId),
   nearby: (latitude, longitude, radiusMeters) => request(`/api/v1/feed/nearby?latitude=${encodeURIComponent(latitude)}&longitude=${encodeURIComponent(longitude)}&radius_meters=${encodeURIComponent(radiusMeters)}`),
   startSession: (payload) => request('/api/v1/parking-sessions', { method: 'POST', body: JSON.stringify(payload) }),
   activeSession: () => request('/api/v1/parking-sessions/active'),

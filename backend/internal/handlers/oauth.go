@@ -25,14 +25,14 @@ const socialUserColumns = `
 	enforcement_alerts_enabled, parking_radius_miles,
 	notification_radius_meters, ask_about_enforcement_after_parking,
 	announce_open_spot_after_unparking, email_verified, is_active, is_admin,
-	mfa_enabled, created_at, updated_at, last_login_at`
+	mfa_enabled, auth_version, created_at, updated_at, last_login_at`
 
 const qualifiedSocialUserColumns = `
 	users.id, users.email, users.username, users.full_name, users.karma_points, users.notifications_enabled,
 	users.enforcement_alerts_enabled, users.parking_radius_miles,
 	users.notification_radius_meters, users.ask_about_enforcement_after_parking,
 	users.announce_open_spot_after_unparking, users.email_verified, users.is_active, users.is_admin,
-	users.mfa_enabled, users.created_at, users.updated_at, users.last_login_at`
+	users.mfa_enabled, users.auth_version, users.created_at, users.updated_at, users.last_login_at`
 
 type OAuthChallengeRequest struct {
 	Provider string `json:"provider"`
@@ -48,6 +48,7 @@ type OAuthCredentialRequest struct {
 }
 
 type OAuthReauthenticationRequest struct {
+	Purpose           string `json:"purpose"`
 	Password          string `json:"password"`
 	MFACode           string `json:"mfa_code"`
 	Provider          string `json:"provider"`
@@ -233,6 +234,13 @@ func (h *AuthHandler) ReauthenticateForOAuthLink(c *gin.Context) {
 		BadRequest(c, "invalid_reauthentication_request", "A current password or linked sign-in method is required")
 		return
 	}
+	if req.Purpose == "" {
+		req.Purpose = "link"
+	}
+	if req.Purpose != "link" && req.Purpose != "delete" {
+		BadRequest(c, "invalid_reauthentication_request", "Invalid security confirmation purpose")
+		return
+	}
 
 	// Passwords are opaque credentials. Do not trim them: the login endpoint
 	// preserves leading/trailing spaces, and reauthentication must match it.
@@ -310,9 +318,9 @@ func (h *AuthHandler) ReauthenticateForOAuthLink(c *gin.Context) {
 	}
 	expiresAt := time.Now().UTC().Add(h.cfg.OAuth.LinkReauthExpiry)
 	if _, err = tx.ExecContext(c.Request.Context(), `
-		INSERT INTO oauth_link_reauth_tokens (user_id, token_hash, expires_at)
-		VALUES ($1, $2, $3)
-	`, userID, auth.HashToken(reauthToken), expiresAt); err != nil {
+		INSERT INTO oauth_link_reauth_tokens (user_id, token_hash, expires_at, purpose)
+		VALUES ($1, $2, $3, $4)
+	`, userID, auth.HashToken(reauthToken), expiresAt, req.Purpose); err != nil {
 		Error(c, http.StatusInternalServerError, "reauthentication_failed", "Unable to confirm your account")
 		return
 	}
@@ -535,7 +543,7 @@ func (h *AuthHandler) createUserForOAuthIdentity(c *gin.Context, tx *sqlx.Tx, id
 func (h *AuthHandler) authResponseForUserTx(c *gin.Context, tx *sqlx.Tx, user *models.User) (*AuthResponse, error) {
 	accessToken, err := auth.GenerateAccessToken(
 		user.ID, user.Email, user.Username, user.IsAdmin,
-		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry,
+		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry, user.AuthVersion,
 	)
 	if err != nil {
 		return nil, err
@@ -584,6 +592,7 @@ func consumeOAuthLinkReauthToken(c *gin.Context, tx *sqlx.Tx, userID uuid.UUID, 
 		UPDATE oauth_link_reauth_tokens
 		SET used_at = CURRENT_TIMESTAMP
 		WHERE user_id = $1
+		  AND purpose = 'link'
 		  AND token_hash = $2
 		  AND used_at IS NULL
 		  AND expires_at > CURRENT_TIMESTAMP

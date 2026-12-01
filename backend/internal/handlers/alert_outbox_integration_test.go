@@ -83,6 +83,7 @@ func TestAlertWritesCreateOutboxJobsIntegration(t *testing.T) {
 	alertBody := []byte(fmt.Sprintf(`{
 		"latitude": %.6f,
 		"longitude": %.6f,
+		"accuracy_meters": 5,
 		"enforcement_type": "ticketing",
 		"severity": "high",
 		"description": "Outbox integration report"

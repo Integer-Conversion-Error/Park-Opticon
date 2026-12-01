@@ -183,9 +183,13 @@ func (h *MFAHandler) Verify(c *gin.Context) {
 	expiresAt := verifiedAt.Add(h.cfg.JWT.AdminMFAStepUp)
 	var accessToken string
 	if account.IsAdmin {
-		accessToken, err = auth.GenerateAdminVerifiedAccessToken(userID, account.Email, account.Username, true, h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry, verifiedAt)
+		version, _ := c.Get("auth_version")
+		authVersion, _ := version.(int64)
+		accessToken, err = auth.GenerateAdminVerifiedAccessToken(userID, account.Email, account.Username, true, h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry, verifiedAt, authVersion)
 	} else {
-		accessToken, err = auth.GenerateAccessToken(userID, account.Email, account.Username, false, h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry)
+		version, _ := c.Get("auth_version")
+		authVersion, _ := version.(int64)
+		accessToken, err = auth.GenerateAccessToken(userID, account.Email, account.Username, false, h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry, authVersion)
 	}
 	if err != nil {
 		Error(c, http.StatusInternalServerError, "mfa_token_failed", "Unable to issue verified session")

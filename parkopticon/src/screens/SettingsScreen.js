@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppState,
   PanResponder,
   ScrollView,
   StyleSheet,
@@ -10,13 +11,9 @@ import {
 import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useThemedStyles } from '../theme';
-import {
-  DEFAULT_SETTINGS,
-  loadSettings,
-  saveSettings,
-} from '../services/localStore';
-import { api, apiAvailable } from '../services/api';
-import { NOTIFICATION_RADIUS_OPTIONS, normalizeNotificationRadius } from '../services/notificationSettings';
+import { DEFAULT_SETTINGS } from '../services/localStore';
+import { loadCachedSettings, reconcileSettings, savePendingSettings } from '../services/settingsSync';
+import { NOTIFICATION_RADIUS_OPTIONS } from '../services/notificationSettings';
 
 const SLIDER_TRACK_INSET = 12;
 
@@ -159,51 +156,43 @@ export default function SettingsScreen() {
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+  const [saveError, setSaveError] = useState('');
+  const editVersion = useRef(0);
 
   useEffect(() => {
     if (!isFocused) return undefined;
     let mounted = true;
-    Promise.all([
-      loadSettings(),
-      apiAvailable() ? api.preferences() : Promise.resolve(null),
-    ])
-      .then(([local, remote]) => {
-        if (!mounted) return;
-        setSettings(
-          remote
-            ? {
-                notificationsEnabled: remote.notifications_enabled,
-                notificationRadiusMeters: normalizeNotificationRadius(remote.notification_radius_meters),
-                askAboutEnforcementAfterParking:
-                  remote.ask_about_enforcement_after_parking,
-                announceOpenSpotAfterUnparking:
-                  remote.announce_open_spot_after_unparking,
-              }
-            : local
-        );
-      })
-      .catch(() => {});
+    const refresh = async () => {
+      const version = editVersion.current;
+      try {
+        const local = await loadCachedSettings();
+        if (mounted && editVersion.current === version) setSettings(local);
+        const reconciled = await reconcileSettings();
+        if (mounted && editVersion.current === version) setSettings(reconciled);
+      } catch {
+        if (mounted) setSaveError('Couldn’t load your saved settings. Try again.');
+      }
+    };
+    refresh();
+    const timer = setInterval(refresh, 60_000);
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refresh();
+    });
     return () => {
       mounted = false;
+      clearInterval(timer);
+      subscription.remove();
     };
   }, [isFocused]);
 
   const updateSettings = async (nextSettings) => {
+    editVersion.current += 1;
     setSettings(nextSettings);
-    await saveSettings(nextSettings);
-    if (apiAvailable()) {
-      try {
-        await api.updatePreferences({
-          notifications_enabled: nextSettings.notificationsEnabled,
-          notification_radius_meters: nextSettings.notificationRadiusMeters,
-          ask_about_enforcement_after_parking:
-            nextSettings.askAboutEnforcementAfterParking,
-          announce_open_spot_after_unparking:
-            nextSettings.announceOpenSpotAfterUnparking,
-        });
-      } catch {
-        // Keep the local setting visible; the next focused load reconciles it.
-      }
+    try {
+      await savePendingSettings(nextSettings);
+      setSaveError('');
+    } catch {
+      setSaveError('Couldn’t save your settings. Try again.');
     }
   };
 
@@ -213,6 +202,7 @@ export default function SettingsScreen() {
       contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + theme.spacing.xl }]}
       showsVerticalScrollIndicator={false}
     >
+      {saveError ? <Text accessibilityRole="alert" style={styles.settingError}>{saveError}</Text> : null}
       <Text style={styles.sectionLabel}>Notifications</Text>
       <View style={styles.card}>
         <View style={styles.row}>
@@ -288,6 +278,7 @@ export default function SettingsScreen() {
 }
 
 const createStyles = (theme) => StyleSheet.create({
+  settingError: { color: theme.colors.error, marginBottom: theme.spacing.md },
   container: { backgroundColor: theme.colors.background, flex: 1 },
   content: { paddingHorizontal: theme.spacing.lg, paddingTop: 20 },
   sectionLabel: {

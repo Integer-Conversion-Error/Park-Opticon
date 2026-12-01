@@ -7,6 +7,7 @@ import {
   appendReport,
   formatTimeAgo,
   getParkingSpotStatus,
+  isReportVisible,
   loadReports,
   loadSettings,
   saveSettings,
@@ -105,4 +106,17 @@ test('relative time communicates just now, minutes, hours, and days', () => {
   expect(formatTimeAgo(new Date(now - 2 * 60_000).toISOString(), now)).toBe('2 min ago');
   expect(formatTimeAgo(new Date(now - 2 * 60 * 60_000).toISOString(), now)).toBe('2 hr ago');
   expect(formatTimeAgo(new Date(now - 2 * 24 * 60 * 60_000).toISOString(), now)).toBe('2d ago');
+});
+
+
+test('guest enforcement warnings expire after two hours, including legacy reports', async () => {
+  jest.spyOn(Date, 'now').mockReturnValue(now);
+  try {
+    const recent = report('recent', now - 2 * 60 * 60_000 + 1, { type: 'ticketing' });
+    const old = report('old', now - 2 * 60 * 60_000, { type: 'chalking' });
+    expect(isReportVisible(recent, now)).toBe(true);
+    expect(isReportVisible(recent, now + 1)).toBe(false);
+    await AsyncStorage.setItem(REPORTS_KEY, JSON.stringify([recent, old]));
+    expect(await loadReports()).toHaveLength(1);
+  } finally { Date.now.mockRestore(); }
 });

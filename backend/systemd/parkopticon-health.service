@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Park Opticon HTTPS and alert worker
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/parkopticon/health.env
+WorkingDirectory=/opt/parkopticon/Park-Opticon/backend
+ExecStart=/opt/parkopticon/Park-Opticon/backend/scripts/check-production.sh

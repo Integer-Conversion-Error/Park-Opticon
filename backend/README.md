@@ -54,6 +54,7 @@ All routes below are under `/api/v1` and protected routes use
 - `GET /parking-spots/nearby`, `PATCH /parking-spots/:id/taken`
 - `POST /parking-spots/:id/verifications`
 - `POST /enforcement-alerts`, `GET /enforcement-alerts/nearby`
+  — creating a report requires `accuracy_meters` between 0 and 50, inclusive
 - `POST /enforcement-alerts/:id/verifications`,
   `PATCH /enforcement-alerts/:id/resolve`
 - `GET /notifications`, `PATCH /notifications/:id/read`,

@@ -29,6 +29,7 @@ type Claims struct {
 	Username           string           `json:"username"`
 	IsAdmin            bool             `json:"is_admin"`
 	TokenType          string           `json:"token_type"`
+	AuthVersion        int64            `json:"auth_version,omitempty"`
 	AdminMFAVerifiedAt *jwt.NumericDate `json:"admin_mfa_verified_at,omitempty"`
 	jwt.RegisteredClaims
 }
@@ -55,15 +56,15 @@ func CheckPassword(password, hash string) error {
 }
 
 // GenerateAccessToken creates a new JWT access token
-func GenerateAccessToken(userID uuid.UUID, email, username string, isAdmin bool, secret string, expiry time.Duration) (string, error) {
-	return generateAccessToken(userID, email, username, isAdmin, secret, expiry, nil)
+func GenerateAccessToken(userID uuid.UUID, email, username string, isAdmin bool, secret string, expiry time.Duration, authVersion ...int64) (string, error) {
+	return generateAccessToken(userID, email, username, isAdmin, secret, expiry, nil, authVersion...)
 }
 
-func GenerateAdminVerifiedAccessToken(userID uuid.UUID, email, username string, isAdmin bool, secret string, expiry time.Duration, verifiedAt time.Time) (string, error) {
-	return generateAccessToken(userID, email, username, isAdmin, secret, expiry, &verifiedAt)
+func GenerateAdminVerifiedAccessToken(userID uuid.UUID, email, username string, isAdmin bool, secret string, expiry time.Duration, verifiedAt time.Time, authVersion ...int64) (string, error) {
+	return generateAccessToken(userID, email, username, isAdmin, secret, expiry, &verifiedAt, authVersion...)
 }
 
-func generateAccessToken(userID uuid.UUID, email, username string, isAdmin bool, secret string, expiry time.Duration, adminMFAVerifiedAt *time.Time) (string, error) {
+func generateAccessToken(userID uuid.UUID, email, username string, isAdmin bool, secret string, expiry time.Duration, adminMFAVerifiedAt *time.Time, authVersion ...int64) (string, error) {
 	claims := &Claims{
 		UserID:    userID,
 		Email:     email,
@@ -78,6 +79,9 @@ func generateAccessToken(userID uuid.UUID, email, username string, isAdmin bool,
 			Issuer:    Issuer,
 			Audience:  []string{Audience},
 		},
+	}
+	if len(authVersion) > 0 {
+		claims.AuthVersion = authVersion[0]
 	}
 	if adminMFAVerifiedAt != nil {
 		claims.AdminMFAVerifiedAt = jwt.NewNumericDate(*adminMFAVerifiedAt)

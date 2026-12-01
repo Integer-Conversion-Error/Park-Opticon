@@ -7,7 +7,7 @@ import Users from './pages/Users';
 import ParkingSpots from './pages/ParkingSpots';
 import MapManager from './pages/MapManager';
 import Templates from './pages/Templates';
-import Analytics from './pages/Analytics';
+import Moderation from './pages/Moderation';
 import './index.css';
 import { clearAccessToken, setAccessToken } from './api/client';
 import AdminMFA from './components/AdminMFA';
@@ -81,7 +81,8 @@ function App() {
           <Route path="parking-spots" element={<ParkingSpots />} />
           <Route path="map" element={<MapManager />} />
           <Route path="templates" element={<Templates />} />
-          <Route path="analytics" element={<Analytics />} />
+          <Route path="moderation" element={<Moderation />} />
+          <Route path="analytics" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
     </BrowserRouter>
