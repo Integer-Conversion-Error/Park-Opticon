@@ -173,3 +173,24 @@ test('a 401 from an old session is never retried as the new account', async () =
   assert.equal(calls.filter((item) => item.url.endsWith('/profile')).length, 1);
   assert.deepEqual(state(), { accessToken: 'b-access', refreshToken: 'b-refresh', signedOut: 0 });
 });
+
+test('a late logout response cannot clear a newer login', async () => {
+  let finishLogout;
+  let logoutStarted;
+  const started = new Promise((resolve) => { logoutStarted = resolve; });
+  const fetch = async (url) => {
+    if (url.endsWith('/auth/logout')) {
+      logoutStarted();
+      return new Promise((resolve) => { finishLogout = resolve; });
+    }
+    if (url.endsWith('/auth/login')) return response(200, { access_token: 'b-access', refresh_token: 'b-refresh' });
+    throw new Error('Unexpected request');
+  };
+  const { api, state } = await loadWorkingAPI(fetch);
+  const oldLogout = api.logout();
+  await started;
+  await api.login({ email: 'b@example.test', password: 'secret' });
+  finishLogout(response(204, null));
+  await assert.rejects(oldLogout, { code: 'account_changed' });
+  assert.deepEqual(state(), { accessToken: 'b-access', refreshToken: 'b-refresh', signedOut: 0 });
+});

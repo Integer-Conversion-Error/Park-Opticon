@@ -37,6 +37,7 @@ CREATE TEMP TABLE notification_deliveries (status text, available_at timestamptz
 SQL
       case "${TEST_QUEUE_FIXTURE:-empty}" in
         cancelled) echo "INSERT INTO notification_deliveries (status, failed_at, error_message) VALUES ('failed', now(), 'push device is inactive');" ;;
+        owner_changed) echo "INSERT INTO notification_deliveries (status, failed_at, error_message) VALUES ('failed', now(), 'push device owner changed');" ;;
         delayed) echo "INSERT INTO alert_dispatch_jobs (status, available_at) VALUES ('pending', now() - interval '10 minutes');" ;;
         failed) echo "INSERT INTO notification_deliveries (status, failed_at, error_message) VALUES ('failed', now(), 'provider unavailable');" ;;
       esac
@@ -95,6 +96,7 @@ run_case invalid_threshold 2 'MAX_QUEUE_AGE_SECONDS must be a positive integer' 
 
 if [[ -n "${TEST_HEALTH_DATABASE_URL:-}" ]]; then
   run_case inactive_device_cancellation 0 'checks passed' TEST_QUEUE_FIXTURE=cancelled
+  run_case changed_owner_cancellation 0 'checks passed' TEST_QUEUE_FIXTURE=owner_changed
   run_case actual_query_lag 1 '1 alert jobs or deliveries are delayed' TEST_QUEUE_FIXTURE=delayed
   run_case actual_query_failure 1 '1 alert jobs or deliveries failed in the last hour' TEST_QUEUE_FIXTURE=failed
 else

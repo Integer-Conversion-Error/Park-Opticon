@@ -9,6 +9,7 @@ import { useThemedStyles } from '../theme';
 import { Button, Input } from '../components';
 import { apiAvailable, api } from '../services/api';
 import { emitSignedOut } from '../services/authEvents';
+import { getSessionGeneration } from '../services/secureStorage';
 import { getSocialAuthPayload, isGoogleSignInSupported, isSocialAuthCancelled, socialProviderLabels } from '../services/socialAuth';
 import { useAppModal } from '../components/AppModal';
 
@@ -356,12 +357,23 @@ export default function ProfileScreen({ navigation }) {
   };
 
   const signOut = async () => {
-    if (apiAvailable()) {
-      await api.updatePushToken(null).catch(() => {});
-      await api.logout();
+    const generation = getSessionGeneration();
+    try {
+      let remoteRevoked = true;
+      if (apiAvailable()) {
+        await api.updatePushToken(null).catch((error) => {
+          if (error?.code === 'account_changed') throw error;
+        });
+        const result = await api.logout(generation);
+        remoteRevoked = result.remoteRevoked;
+      }
+      emitSignedOut();
+      showModal('Signed out', remoteRevoked
+        ? 'Your local private session data was cleared.'
+        : 'Signed out on this device. The server session could not be revoked.');
+    } catch (error) {
+      if (error?.code !== 'account_changed') showModal('Could not sign out', 'Couldn’t clear your local session. Try again.');
     }
-    emitSignedOut();
-    showModal('Signed out', 'Your local private session data was cleared.');
   };
 
   const signOutEverywhere = async () => {

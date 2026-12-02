@@ -37,7 +37,7 @@ SELECT
     (status = 'processing' AND (locked_at IS NULL OR locked_at < CURRENT_TIMESTAMP - make_interval(secs => :max_age)))),
   (SELECT count(*) FROM alert_dispatch_jobs WHERE status = 'failed' AND completed_at > CURRENT_TIMESTAMP - INTERVAL '1 hour') +
   (SELECT count(*) FROM notification_deliveries WHERE status = 'failed' AND failed_at > CURRENT_TIMESTAMP - INTERVAL '1 hour'
-    AND COALESCE(error_message, '') <> 'push device is inactive');
+    AND COALESCE(error_message, '') NOT IN ('push device is inactive', 'push device owner changed'));
 SQL
 )" || queue_state=""
 if [[ ! "$queue_state" =~ ^[0-9]+\|[0-9]+$ ]]; then

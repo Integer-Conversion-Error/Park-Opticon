@@ -12,7 +12,7 @@ import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useThemedStyles } from '../theme';
 import { DEFAULT_SETTINGS } from '../services/localStore';
-import { loadCachedSettings, reconcileSettings, savePendingSettings } from '../services/settingsSync';
+import { loadCachedSettingsState, reconcileSettingsState, savePendingSettings } from '../services/settingsSync';
 import { NOTIFICATION_RADIUS_OPTIONS } from '../services/notificationSettings';
 
 const SLIDER_TRACK_INSET = 12;
@@ -157,20 +157,32 @@ export default function SettingsScreen() {
   const isFocused = useIsFocused();
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [saveError, setSaveError] = useState('');
+  const [settingsStatus, setSettingsStatus] = useState('loading');
   const editVersion = useRef(0);
+  const screenActive = useRef(false);
 
   useEffect(() => {
     if (!isFocused) return undefined;
     let mounted = true;
+    screenActive.current = true;
     const refresh = async () => {
       const version = editVersion.current;
       try {
-        const local = await loadCachedSettings();
-        if (mounted && editVersion.current === version) setSettings(local);
-        const reconciled = await reconcileSettings();
-        if (mounted && editVersion.current === version) setSettings(reconciled);
+        const local = await loadCachedSettingsState();
+        if (mounted && editVersion.current === version && local.available) {
+          setSettings(local.settings);
+          setSettingsStatus('ready');
+        }
+        const reconciled = await reconcileSettingsState();
+        if (mounted && editVersion.current === version) {
+          if (reconciled.available) setSettings(reconciled.settings);
+          setSettingsStatus(reconciled.available ? 'ready' : 'unavailable');
+        }
       } catch {
-        if (mounted) setSaveError('Couldn’t load your saved settings. Try again.');
+        if (mounted) {
+          setSaveError('Couldn’t load your saved settings. Try again.');
+          setSettingsStatus((current) => current === 'ready' ? current : 'unavailable');
+        }
       }
     };
     refresh();
@@ -180,17 +192,24 @@ export default function SettingsScreen() {
     });
     return () => {
       mounted = false;
+      screenActive.current = false;
       clearInterval(timer);
       subscription.remove();
     };
   }, [isFocused]);
 
-  const updateSettings = async (nextSettings) => {
-    editVersion.current += 1;
-    setSettings(nextSettings);
+  const updateSettings = async (changes) => {
+    const version = ++editVersion.current;
+    setSettings((current) => ({ ...current, ...changes }));
     try {
-      await savePendingSettings(nextSettings);
+      await savePendingSettings(changes);
       setSaveError('');
+      // A first edit can happen before the account's initial server load.
+      // Show the reconciled untouched fields once syncing finishes, without
+      // replacing a newer edit made while the request was in flight.
+      reconcileSettingsState().then((next) => {
+        if (screenActive.current && editVersion.current === version && next.available) setSettings(next.settings);
+      }).catch(() => {});
     } catch {
       setSaveError('Couldn’t save your settings. Try again.');
     }
@@ -203,6 +222,11 @@ export default function SettingsScreen() {
       showsVerticalScrollIndicator={false}
     >
       {saveError ? <Text accessibilityRole="alert" style={styles.settingError}>{saveError}</Text> : null}
+      {settingsStatus !== 'ready' ? (
+        <Text accessibilityLiveRegion="polite" style={styles.groupFootnote}>
+          {settingsStatus === 'loading' ? 'Loading settings…' : 'Connect to load your settings.'}
+        </Text>
+      ) : (<>
       <Text style={styles.sectionLabel}>Notifications</Text>
       <View style={styles.card}>
         <View style={styles.row}>
@@ -213,7 +237,7 @@ export default function SettingsScreen() {
             testID="settings-notifications-switch"
             value={settings.notificationsEnabled}
             onValueChange={(value) =>
-              updateSettings({ ...settings, notificationsEnabled: value })
+              updateSettings({ notificationsEnabled: value })
             }
             trackColor={{ false: theme.colors.border.medium, true: theme.colors.primary }}
             thumbColor={theme.colors.white}
@@ -237,10 +261,7 @@ export default function SettingsScreen() {
             }))
           }
           onSlidingComplete={(radius) =>
-            updateSettings({
-              ...settings,
-              notificationRadiusMeters: radius,
-            })
+            updateSettings({ notificationRadiusMeters: radius })
           }
         />
       </View>
@@ -258,10 +279,7 @@ export default function SettingsScreen() {
             testID="settings-share-open-spot-switch"
             value={settings.announceOpenSpotAfterUnparking}
             onValueChange={(value) =>
-              updateSettings({
-                ...settings,
-                announceOpenSpotAfterUnparking: value,
-              })
+              updateSettings({ announceOpenSpotAfterUnparking: value })
             }
             trackColor={{ false: theme.colors.border.medium, true: theme.colors.primary }}
             thumbColor={theme.colors.white}
@@ -273,6 +291,7 @@ export default function SettingsScreen() {
         When you unpark, share an approximate location with nearby drivers.
         Your name, vehicle, and private parking session stay private.
       </Text>
+      </>)}
     </ScrollView>
   );
 }

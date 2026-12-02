@@ -162,6 +162,9 @@ func (h *AuthHandler) OAuthSignIn(c *gin.Context) {
 			Error(c, http.StatusInternalServerError, "social_sign_in_failed", "Unable to sign in right now")
 			return
 		}
+	} else if errors.Is(err, errOAuthIdentityDisappeared) {
+		Error(c, http.StatusConflict, "social_sign_in_retry", "This sign-in changed. Please try again.")
+		return
 	} else if err != nil {
 		Error(c, http.StatusInternalServerError, "social_sign_in_failed", "Unable to sign in right now")
 		return
@@ -363,6 +366,22 @@ func (h *AuthHandler) LinkOAuthIdentity(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
+	// Account deletion locks users before cascading identity and proof rows.
+	// Acquire the same lock before consuming the proof or linking an identity.
+	var authVersion int64
+	err = tx.GetContext(c.Request.Context(), &authVersion, `SELECT auth_version FROM users WHERE id = $1 AND is_active = true FOR UPDATE`, userID)
+	if err == sql.ErrNoRows {
+		Error(c, http.StatusUnauthorized, "account_inactive", "Invalid or expired token")
+		return
+	}
+	if err != nil {
+		Error(c, http.StatusInternalServerError, "identity_link_failed", "Unable to link this sign-in method")
+		return
+	}
+	if issuedVersion, ok := c.Get("auth_version"); ok && issuedVersion != authVersion {
+		Error(c, http.StatusUnauthorized, "session_revoked", "Invalid or expired token")
+		return
+	}
 	if !consumeOAuthLinkReauthToken(c, tx, userID, req.ReauthToken) {
 		return
 	}
@@ -489,15 +508,37 @@ func (h *AuthHandler) verifyOAuthCredential(c *gin.Context, req OAuthCredentialR
 	return nil, false
 }
 
+var errOAuthIdentityDisappeared = errors.New("linked identity disappeared while signing in")
+
 func findUserByOAuthIdentity(c *gin.Context, tx *sqlx.Tx, identity *auth.SocialIdentity) (*models.User, error) {
+	// Resolve the owner without locking the identity, then lock the user first.
+	// Recheck the identity after acquiring the user lock to handle concurrent
+	// deletion without issuing a session for an identity that disappeared.
+	var userID uuid.UUID
+	err := tx.GetContext(c.Request.Context(), &userID, `
+		SELECT user_id FROM oauth_identities WHERE provider = $1 AND provider_subject = $2
+	`, identity.Provider, identity.Subject)
+	if err != nil {
+		return nil, err
+	}
+	var lockedUser uuid.UUID
+	if err := tx.GetContext(c.Request.Context(), &lockedUser, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, userID); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, errOAuthIdentityDisappeared
+		}
+		return nil, err
+	}
 	user := &models.User{}
-	err := tx.GetContext(c.Request.Context(), user, `
+	err = tx.GetContext(c.Request.Context(), user, `
 		SELECT `+qualifiedSocialUserColumns+`
 		FROM oauth_identities identities
 		JOIN users ON users.id = identities.user_id
-		WHERE identities.provider = $1 AND identities.provider_subject = $2
-		FOR UPDATE OF identities, users
-	`, identity.Provider, identity.Subject)
+		WHERE identities.provider = $1 AND identities.provider_subject = $2 AND users.id = $3
+		FOR UPDATE OF identities
+	`, identity.Provider, identity.Subject, userID)
+	if err == sql.ErrNoRows {
+		return nil, errOAuthIdentityDisappeared
+	}
 	return user, err
 }
 

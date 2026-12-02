@@ -9,7 +9,8 @@ jest.mock('@expo/vector-icons', () => ({ Ionicons: () => null }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
 jest.mock('@react-navigation/native', () => ({ useIsFocused: () => true }));
 jest.mock('@react-navigation/bottom-tabs', () => ({ useBottomTabBarHeight: () => 56 }));
-jest.mock('../src/services/api', () => ({ apiAvailable: () => true, api: { profile: jest.fn(), communityImpact: jest.fn(), identities: jest.fn(), reauthenticate: jest.fn(), deleteAccount: jest.fn(), logoutAll: jest.fn() } }));
+jest.mock('../src/services/api', () => ({ apiAvailable: () => true, api: { profile: jest.fn(), communityImpact: jest.fn(), identities: jest.fn(), reauthenticate: jest.fn(), deleteAccount: jest.fn(), logoutAll: jest.fn(), logout: jest.fn(), updatePushToken: jest.fn() } }));
+jest.mock('../src/services/secureStorage', () => ({ getSessionGeneration: () => 1 }));
 jest.mock('../src/services/authEvents', () => ({ emitSignedOut: jest.fn() }));
 jest.mock('../src/services/socialAuth', () => ({ getSocialAuthPayload: jest.fn(), isGoogleSignInSupported: () => false, isSocialAuthCancelled: () => false, socialProviderLabels: { google: 'Google', apple: 'Apple' } }));
 jest.mock('../src/components/AppModal', () => ({ useAppModal: jest.fn() }));
@@ -24,6 +25,8 @@ beforeEach(() => {
   api.reauthenticate.mockResolvedValue({ reauthentication_token: 'fresh-proof' });
   api.deleteAccount.mockResolvedValue();
   api.logoutAll.mockResolvedValue();
+  api.logout.mockResolvedValue({ remoteRevoked: true });
+  api.updatePushToken.mockResolvedValue();
 });
 
 test('account deletion requires confirmation and fresh password proof before sign out', async () => {
@@ -48,4 +51,36 @@ test('sign out everywhere revokes the account before leaving', async () => {
   await act(async () => { await dialog[2].find((button) => button.text === 'Sign out').onPress(); });
   expect(api.logoutAll).toHaveBeenCalled();
   expect(emitSignedOut).toHaveBeenCalled();
+});
+
+test('offline sign out leaves the account and explains that server revocation failed', async () => {
+  api.updatePushToken.mockRejectedValue(new Error('offline'));
+  api.logout.mockResolvedValue({ remoteRevoked: false });
+  const view = await render(<ProfileScreen navigation={{ navigate: jest.fn() }} />);
+  await userEvent.press(view.getByLabelText('Sign out'));
+  const dialog = showModal.mock.calls.find(([title]) => title === 'Sign out');
+  await act(async () => { await dialog[2].find((button) => button.text === 'Sign out').onPress(); });
+  expect(api.logout).toHaveBeenCalledWith(1);
+  expect(emitSignedOut).toHaveBeenCalled();
+  expect(showModal).toHaveBeenCalledWith('Signed out', expect.stringContaining('server session could not be revoked'));
+});
+
+test('local credential cleanup failure stays signed in and is visible', async () => {
+  api.logout.mockRejectedValue(new Error('secure storage error'));
+  const view = await render(<ProfileScreen navigation={{ navigate: jest.fn() }} />);
+  await userEvent.press(view.getByLabelText('Sign out'));
+  const dialog = showModal.mock.calls.find(([title]) => title === 'Sign out');
+  await act(async () => { await dialog[2].find((button) => button.text === 'Sign out').onPress(); });
+  expect(emitSignedOut).not.toHaveBeenCalled();
+  expect(showModal).toHaveBeenCalledWith('Could not sign out', expect.stringContaining('local session'));
+});
+
+test('a changed account is not signed out after a stale push update', async () => {
+  api.updatePushToken.mockRejectedValue({ code: 'account_changed' });
+  const view = await render(<ProfileScreen navigation={{ navigate: jest.fn() }} />);
+  await userEvent.press(view.getByLabelText('Sign out'));
+  const dialog = showModal.mock.calls.find(([title]) => title === 'Sign out');
+  await act(async () => { await dialog[2].find((button) => button.text === 'Sign out').onPress(); });
+  expect(api.logout).not.toHaveBeenCalled();
+  expect(emitSignedOut).not.toHaveBeenCalled();
 });

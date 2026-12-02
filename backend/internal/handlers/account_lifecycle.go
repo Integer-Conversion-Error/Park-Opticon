@@ -77,7 +77,13 @@ func (h *AuthHandler) RequestPasswordReset(c *gin.Context) {
 			tx, txErr := h.db.BeginTxx(c.Request.Context(), nil)
 			if txErr == nil {
 				defer tx.Rollback()
-				_, txErr = tx.ExecContext(c.Request.Context(), `UPDATE account_tokens SET used_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND token_type = 'password_reset' AND used_at IS NULL`, userID)
+				// Match deletion's user-before-child lock order, including when
+				// a previous reset token already exists.
+				var lockedUser uuid.UUID
+				txErr = tx.GetContext(c.Request.Context(), &lockedUser, `SELECT id FROM users WHERE id = $1 AND is_active = true AND password_hash IS NOT NULL FOR UPDATE`, userID)
+				if txErr == nil {
+					_, txErr = tx.ExecContext(c.Request.Context(), `UPDATE account_tokens SET used_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND token_type = 'password_reset' AND used_at IS NULL`, userID)
+				}
 				if txErr == nil {
 					_, txErr = tx.ExecContext(c.Request.Context(), `INSERT INTO account_tokens (user_id, token_type, token_hash, expires_at) VALUES ($1, 'password_reset', $2, CURRENT_TIMESTAMP + INTERVAL '15 minutes')`, userID, auth.HashToken(code))
 				}
@@ -132,7 +138,30 @@ func (h *AuthHandler) ConfirmPasswordReset(c *gin.Context) {
 	}
 	defer tx.Rollback()
 	var userID uuid.UUID
-	err = tx.GetContext(c.Request.Context(), &userID, `SELECT t.user_id FROM account_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = $1 AND t.token_type = 'password_reset' AND t.used_at IS NULL AND t.expires_at > CURRENT_TIMESTAMP AND u.is_active = true AND u.password_hash IS NOT NULL FOR UPDATE OF t, u`, auth.HashToken(strings.TrimSpace(req.Code)))
+	codeHash := auth.HashToken(strings.TrimSpace(req.Code))
+	err = tx.GetContext(c.Request.Context(), &userID, `SELECT user_id FROM account_tokens WHERE token_hash = $1 AND token_type = 'password_reset' AND used_at IS NULL AND expires_at > CURRENT_TIMESTAMP`, codeHash)
+	if err == sql.ErrNoRows {
+		Error(c, http.StatusBadRequest, "reset_invalid", "This reset code is invalid or expired")
+		return
+	}
+	if err != nil {
+		Error(c, http.StatusInternalServerError, "reset_failed", "Unable to reset your password")
+		return
+	}
+	// Lock the account before the token to match account deletion, and
+	// revalidate the token after waiting for either row.
+	var lockedUser uuid.UUID
+	err = tx.GetContext(c.Request.Context(), &lockedUser, `SELECT id FROM users WHERE id = $1 AND is_active = true AND password_hash IS NOT NULL FOR UPDATE`, userID)
+	if err == sql.ErrNoRows {
+		Error(c, http.StatusBadRequest, "reset_invalid", "This reset code is invalid or expired")
+		return
+	}
+	if err != nil {
+		Error(c, http.StatusInternalServerError, "reset_failed", "Unable to reset your password")
+		return
+	}
+	var lockedToken uuid.UUID
+	err = tx.GetContext(c.Request.Context(), &lockedToken, `SELECT id FROM account_tokens WHERE user_id = $1 AND token_hash = $2 AND token_type = 'password_reset' AND used_at IS NULL AND expires_at > CURRENT_TIMESTAMP FOR UPDATE`, userID, codeHash)
 	if err == sql.ErrNoRows {
 		Error(c, http.StatusBadRequest, "reset_invalid", "This reset code is invalid or expired")
 		return
@@ -202,6 +231,31 @@ func (h *AuthHandler) DeleteAccount(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
+	// Serialize deletion with writes referencing this account. A report that
+	// starts before this lock must finish before the scrub; one that starts
+	// after it cannot be inserted once the user has been deleted.
+	var lockedUser uuid.UUID
+	if err = tx.GetContext(c.Request.Context(), &lockedUser, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, userID); err != nil {
+		if err == sql.ErrNoRows {
+			Error(c, http.StatusUnauthorized, "account_inactive", "Invalid or expired token")
+			return
+		}
+		Error(c, http.StatusInternalServerError, "deletion_failed", "Unable to delete your account")
+		return
+	}
+	// The request may have waited for a concurrent logout or password reset
+	// after middleware authenticated it. Do not use a stale session's proof.
+	if expected, ok := c.Get("auth_version"); ok {
+		var currentVersion int64
+		if err = tx.GetContext(c.Request.Context(), &currentVersion, `SELECT auth_version FROM users WHERE id = $1`, userID); err != nil {
+			Error(c, http.StatusInternalServerError, "deletion_failed", "Unable to delete your account")
+			return
+		}
+		if version, valid := expected.(int64); !valid || version != currentVersion {
+			Error(c, http.StatusUnauthorized, "session_revoked", "Invalid or expired token")
+			return
+		}
+	}
 	var proof uuid.UUID
 	err = tx.GetContext(c.Request.Context(), &proof, `UPDATE oauth_link_reauth_tokens SET used_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND token_hash = $2 AND purpose = 'delete' AND used_at IS NULL AND expires_at > CURRENT_TIMESTAMP RETURNING id`, userID, auth.HashToken(req.ReauthToken))
 	if err == sql.ErrNoRows {
@@ -213,8 +267,8 @@ func (h *AuthHandler) DeleteAccount(c *gin.Context) {
 		return
 	}
 	// Preserve useful reports without free-form data that could identify their author.
-	if _, err = tx.ExecContext(c.Request.Context(), `UPDATE parking_spots SET reporter_id = NULL, address = NULL, notes = NULL WHERE reporter_id = $1`, userID); err == nil {
-		_, err = tx.ExecContext(c.Request.Context(), `UPDATE enforcement_alerts SET reporter_id = NULL, address = NULL, description = '' WHERE reporter_id = $1`, userID)
+	if _, err = tx.ExecContext(c.Request.Context(), `UPDATE parking_spots SET reporter_id = NULL, address = NULL, street_name = NULL, notes = NULL WHERE reporter_id = $1`, userID); err == nil {
+		_, err = tx.ExecContext(c.Request.Context(), `UPDATE enforcement_alerts SET reporter_id = NULL, address = NULL, street_name = NULL, description = '' WHERE reporter_id = $1`, userID)
 	}
 	if err == nil {
 		_, err = tx.ExecContext(c.Request.Context(), `DELETE FROM parking_spot_photos WHERE uploader_id = $1`, userID)

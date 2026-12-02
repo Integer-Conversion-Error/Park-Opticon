@@ -25,8 +25,12 @@ public launch. Track actual deployment and device evidence separately.
 
 - Expo provider acceptance does not prove device delivery; receipt polling is
   not implemented. Monitor delivery failures and validate on devices.
+- Signing out on one device currently disables push registrations for all
+  devices on that account. Other devices must register again to receive alerts.
 - Photo upload/storage, ticket appeals, and direct client database access are
   outside the current MVP.
+- Account deletion removes photo records from the database; any historical
+  external photo objects and backups need separate retention procedures.
 - The backend has a separate enforcement-alert preference that the mobile
   settings screen does not currently expose independently.
 - Load-test queue fan-out and shared rate limiting with realistic traffic;

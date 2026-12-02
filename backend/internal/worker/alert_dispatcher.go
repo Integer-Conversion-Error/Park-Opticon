@@ -50,15 +50,14 @@ type dispatchJob struct {
 }
 
 type deliveryJob struct {
-	ID             uuid.UUID  `db:"id"`
-	NotificationID uuid.UUID  `db:"notification_id"`
-	DeviceID       uuid.UUID  `db:"device_id"`
-	Attempts       int        `db:"attempts"`
-	MaxAttempts    int        `db:"max_attempts"`
-	PushToken      string     `db:"push_token"`
-	Title          string     `db:"title"`
-	Body           string     `db:"body"`
-	AlertID        *uuid.UUID `db:"alert_id"`
+	ID              uuid.UUID `db:"id"`
+	NotificationID  uuid.UUID `db:"notification_id"`
+	DeviceID        uuid.UUID `db:"device_id"`
+	RecipientID     uuid.UUID `db:"recipient_id"`
+	DeviceUpdatedAt time.Time `db:"device_updated_at"`
+	Attempts        int       `db:"attempts"`
+	MaxAttempts     int       `db:"max_attempts"`
+	PushToken       string    `db:"push_token"`
 }
 
 func NewAlertDispatcher(db *sqlx.DB, cfg *config.Config) *AlertDispatcher {
@@ -368,17 +367,12 @@ func (w *AlertDispatcher) processDeliveryBatch(ctx context.Context) error {
 
 	messages := make([]notifications.Message, len(deliveries))
 	for index, delivery := range deliveries {
-		data := map[string]string{
-			"notification_id": delivery.NotificationID.String(),
-		}
-		if delivery.AlertID != nil {
-			data["alert_id"] = delivery.AlertID.String()
-		}
+		// Push providers may deliver an already accepted message after this
+		// device changes accounts. Keep details inside the authenticated app.
 		messages[index] = notifications.Message{
 			Token: delivery.PushToken,
-			Title: delivery.Title,
-			Body:  delivery.Body,
-			Data:  data,
+			Title: "Parking alert",
+			Body:  "Open Park Opticon for details.",
 		}
 	}
 
@@ -425,7 +419,9 @@ func (w *AlertDispatcher) claimDeliveryBatch(ctx context.Context) ([]deliveryJob
 		WITH candidates AS (
 			SELECT deliveries.id
 			FROM notification_deliveries deliveries
+			JOIN notifications ON notifications.id = deliveries.notification_id
 			JOIN user_devices devices ON devices.id = deliveries.device_id AND devices.is_active = true
+			    AND devices.user_id = notifications.user_id
 			WHERE (
 				(deliveries.status = 'pending' AND deliveries.available_at <= CURRENT_TIMESTAMP)
 				OR
@@ -451,7 +447,7 @@ func (w *AlertDispatcher) claimDeliveryBatch(ctx context.Context) ([]deliveryJob
 		)
 		SELECT claimed.id, claimed.notification_id, claimed.device_id,
 			claimed.attempts, claimed.max_attempts, devices.push_token,
-			notifications.title, notifications.body, notifications.related_id AS alert_id
+			devices.updated_at AS device_updated_at, notifications.user_id AS recipient_id
 		FROM claimed
 		JOIN user_devices devices ON devices.id = claimed.device_id
 		JOIN notifications ON notifications.id = claimed.notification_id
@@ -508,8 +504,8 @@ func (w *AlertDispatcher) retryOrFailDelivery(ctx context.Context, delivery deli
 		if _, err := w.db.ExecContext(ctx, `
 			UPDATE user_devices
 			SET is_active = false, updated_at = CURRENT_TIMESTAMP
-			WHERE id = $1
-		`, delivery.DeviceID); err != nil {
+			WHERE id = $1 AND user_id = $2 AND updated_at = $3
+		`, delivery.DeviceID, delivery.RecipientID, delivery.DeviceUpdatedAt); err != nil {
 			return fmt.Errorf("deactivate invalid push device %s: %w", delivery.DeviceID, err)
 		}
 	}
@@ -588,11 +584,13 @@ func (w *AlertDispatcher) markUndeliverableDevices(ctx context.Context) error {
 		UPDATE notification_deliveries deliveries
 		SET status = 'failed', failed_at = CURRENT_TIMESTAMP,
 			locked_at = NULL, locked_by = NULL,
-			error_message = COALESCE(deliveries.error_message, 'push device is inactive'),
+			error_message = CASE WHEN devices.user_id <> notifications.user_id
+				THEN 'push device owner changed' ELSE 'push device is inactive' END,
 			updated_at = CURRENT_TIMESTAMP
-		FROM user_devices devices
+		FROM user_devices devices, notifications
 		WHERE devices.id = deliveries.device_id
-		  AND devices.is_active = false
+		  AND notifications.id = deliveries.notification_id
+		  AND (devices.is_active = false OR devices.user_id <> notifications.user_id)
 		  AND deliveries.status IN ('pending', 'processing')
 	`)
 	if err != nil {

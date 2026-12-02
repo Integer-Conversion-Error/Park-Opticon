@@ -133,9 +133,11 @@ func TestAlertDispatcherPipelineIntegration(t *testing.T) {
 	assertNotificationCount(t, db, userID, 1)
 	assertSessionAlertCount(t, db, sessionOneID, 1)
 	assertDeliveryCount(t, db, userID, "sent", 1)
-	if len(sender.messages) != 1 || sender.messages[0].Data["alert_id"] != alertOneID.String() {
+	if len(sender.messages) != 1 || sender.messages[0].Token != pushToken {
 		t.Fatalf("expected one delivered alert-one message, got %#v", sender.messages)
 	}
+	assertPrivatePushPayload(t, sender.messages[0])
+	assertNotificationRelatedTo(t, db, userID, alertOneID)
 
 	// Ending the first session lets the same user park again. The second alert
 	// existed before that new session, so this exercises the parking-session
@@ -184,9 +186,11 @@ func TestAlertDispatcherPipelineIntegration(t *testing.T) {
 	assertNotificationCount(t, db, userID, 2)
 	assertSessionAlertCount(t, db, sessionTwoID, 1)
 	assertDeliveryCount(t, db, userID, "sent", 2)
-	if len(sender.messages) != 2 || sender.messages[1].Data["alert_id"] != alertTwoID.String() {
+	if len(sender.messages) != 2 || sender.messages[1].Token != pushToken {
 		t.Fatalf("expected a delivered alert-two message, got %#v", sender.messages)
 	}
+	assertPrivatePushPayload(t, sender.messages[1])
+	assertNotificationRelatedTo(t, db, userID, alertTwoID)
 
 	// A provider outage leaves the durable delivery queued. Once it becomes
 	// available again, the same notification retries instead of being dropped
@@ -232,9 +236,11 @@ func TestAlertDispatcherPipelineIntegration(t *testing.T) {
 	}
 	assertDeliveryCount(t, db, userID, "sent", 3)
 	assertDeliveryAttempts(t, db, userID, alertThreeID, 2)
-	if len(sender.messages) != 3 || sender.messages[2].Data["alert_id"] != alertThreeID.String() {
+	if len(sender.messages) != 3 || sender.messages[2].Token != pushToken {
 		t.Fatalf("expected retried alert-three message, got %#v", sender.messages)
 	}
+	assertPrivatePushPayload(t, sender.messages[2])
+	assertNotificationRelatedTo(t, db, userID, alertThreeID)
 
 	// Completed jobs cannot fan out duplicate notifications on later cycles.
 	if err := dispatcher.ProcessOnce(context.Background()); err != nil {
@@ -242,6 +248,21 @@ func TestAlertDispatcherPipelineIntegration(t *testing.T) {
 	}
 	assertNotificationCount(t, db, userID, 3)
 	assertDeliveryCount(t, db, userID, "sent", 3)
+}
+
+func assertPrivatePushPayload(t *testing.T, message notifications.Message) {
+	t.Helper()
+	if message.Title != "Parking alert" || message.Body != "Open Park Opticon for details." || len(message.Data) != 0 {
+		t.Fatalf("push contains account-specific content: %#v", message)
+	}
+}
+
+func assertNotificationRelatedTo(t *testing.T, db *sqlx.DB, userID, alertID uuid.UUID) {
+	t.Helper()
+	var found bool
+	if err := db.Get(&found, `SELECT EXISTS(SELECT 1 FROM notifications WHERE user_id = $1 AND related_id = $2)`, userID, alertID); err != nil || !found {
+		t.Fatalf("in-app notification for alert missing: %v", err)
+	}
 }
 
 func assertJobStatus(t *testing.T, db *sqlx.DB, jobID uuid.UUID, want string) {

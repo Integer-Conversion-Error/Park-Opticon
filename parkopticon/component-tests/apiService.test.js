@@ -122,3 +122,17 @@ test('feed normalization preserves report kinds and derived confidence', () => {
   expect(reports[0].confidence).toBeCloseTo(0.67);
   expect(reports[1].confidence).toBeCloseTo(0.51);
 });
+
+test('sign out clears local credentials even when the network is offline', async () => {
+  const { api, storage } = load();
+  global.fetch = jest.fn().mockRejectedValue(new Error('offline'));
+  await expect(api.logout()).resolves.toEqual({ remoteRevoked: false });
+  expect(storage.clearTokensForSession).toHaveBeenCalledWith(1);
+});
+
+test('sign out surfaces a local credential deletion failure', async () => {
+  const { api, storage } = load();
+  global.fetch = jest.fn(async () => response(204, null));
+  storage.clearTokensForSession.mockRejectedValue(new Error('secure storage failed'));
+  await expect(api.logout()).rejects.toThrow('secure storage failed');
+});

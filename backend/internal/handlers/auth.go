@@ -365,6 +365,20 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 	}
 	defer tx.Rollback()
 
+	// Account-wide revocation and deletion lock the user before touching
+	// sessions. Use the same order so a concurrent refresh cannot deadlock
+	// while a session is being revoked or removed.
+	var activeUser uuid.UUID
+	err = tx.GetContext(c.Request.Context(), &activeUser, `SELECT id FROM users WHERE id = $1 AND is_active = true FOR UPDATE`, claims.UserID)
+	if err == sql.ErrNoRows {
+		Error(c, http.StatusUnauthorized, "refresh_invalid", "Invalid or expired refresh token")
+		return
+	}
+	if err != nil {
+		Error(c, http.StatusInternalServerError, "refresh_failed", "Unable to load refresh session")
+		return
+	}
+
 	var session struct {
 		ID            uuid.UUID `db:"id"`
 		UserID        uuid.UUID `db:"user_id"`
@@ -383,7 +397,7 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 		  AND s.revoked_at IS NULL
 		  AND s.expires_at > CURRENT_TIMESTAMP
 		  AND u.is_active = true
-		FOR UPDATE
+		FOR UPDATE OF s
 	`, claims.UserID, auth.HashToken(req.RefreshToken))
 	if err == sql.ErrNoRows {
 		// A previously rotated token is a reuse signal. Revoke its entire
@@ -527,6 +541,23 @@ func (h *AuthHandler) UpdatePushToken(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
+
+	// Deletion and sign-out-everywhere take this lock before modifying device
+	// rows; take it before registering or disabling a device as well.
+	var authVersion int64
+	err = tx.GetContext(c.Request.Context(), &authVersion, `SELECT auth_version FROM users WHERE id = $1 AND is_active = true FOR UPDATE`, userID)
+	if err == sql.ErrNoRows {
+		Error(c, http.StatusUnauthorized, "account_inactive", "Invalid or expired token")
+		return
+	}
+	if err != nil {
+		Error(c, http.StatusInternalServerError, "push_token_unavailable", "Unable to update push token")
+		return
+	}
+	if issuedVersion, ok := c.Get("auth_version"); ok && issuedVersion != authVersion {
+		Error(c, http.StatusUnauthorized, "session_revoked", "Invalid or expired token")
+		return
+	}
 
 	if pushToken == "" {
 		if _, err = tx.ExecContext(c.Request.Context(), `

@@ -162,8 +162,18 @@ func TestAccountLifecycleIntegration(t *testing.T) {
 	loggedIn = lifecycleCall(t, r, "POST", "/login", "", map[string]any{"email": email, "password": "replacement-password"}, 200)
 	token = lifecycleString(t, loggedIn, "access_token")
 	report := testutil.Report(t, db, "enforcement", uuid.MustParse(userID), 43.64, -79.38, 0)
+	spot := testutil.Report(t, db, "parking", uuid.MustParse(userID), 43.64, -79.38, 5)
 	otherUser := testutil.User(t, db, 1000)
 	otherReport := testutil.Report(t, db, "enforcement", otherUser, 43.64, -79.38, 10)
+	if _, err := db.Exec(`UPDATE enforcement_alerts SET address = 'private address', street_name = 'private street', description = 'private description' WHERE id = $1`, report); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE parking_spots SET address = 'private address', street_name = 'private street', notes = 'private notes' WHERE id = $1`, spot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE enforcement_alerts SET street_name = 'other street' WHERE id = $1`, otherReport); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`INSERT INTO verifications (user_id, verifiable_type, verifiable_id, verification_type) VALUES ($1, 'enforcement_alert', $2, 'deny')`, userID, otherReport); err != nil {
 		t.Fatal(err)
 	}
@@ -174,11 +184,75 @@ func TestAccountLifecycleIntegration(t *testing.T) {
 	lifecycleCall(t, r, "DELETE", "/profile", token, map[string]any{"reauthentication_token": lifecycleString(t, linkProof, "reauthentication_token")}, 428)
 	lifecycleCall(t, r, "POST", "/reauth", token, map[string]any{"password": "replacement-password", "purpose": "delete"}, 428)
 	proof := lifecycleCall(t, r, "POST", "/reauth", token, map[string]any{"password": "replacement-password", "purpose": "delete", "mfa_code": mfaCode}, 200)
-	lifecycleCall(t, r, "DELETE", "/profile", token, map[string]any{"reauthentication_token": lifecycleString(t, proof, "reauthentication_token")}, 204)
+	// A report being inserted concurrently must commit before deletion scrubs
+	// authored reports. Its foreign-key check holds a key-share user lock.
+	inFlightReportID := uuid.New()
+	inFlight, err := db.Beginx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inFlight.Rollback()
+	if _, err := inFlight.Exec(`INSERT INTO enforcement_alerts (id, reporter_id, location, latitude, longitude, enforcement_type, description, address, street_name) VALUES ($1, $2, ST_SetSRID(ST_MakePoint(-79.38, 43.64), 4326)::geography, 43.64, -79.38, 'ticketing', 'in-flight private description', 'in-flight private address', 'in-flight private street')`, inFlightReportID, userID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM enforcement_alerts WHERE id = $1`, inFlightReportID) })
+	body, err := json.Marshal(map[string]any{"reauthentication_token": lifecycleString(t, proof, "reauthentication_token")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("DELETE", "/profile", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+token)
+	deleted := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, request)
+		deleted <- response
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var waiting bool
+		if err := db.Get(&waiting, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%SELECT id FROM users WHERE id = $1 FOR UPDATE%')`); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case response := <-deleted:
+			t.Fatalf("account deletion completed before the concurrent report committed: %d", response.Code)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("account deletion did not wait for the in-flight report")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := inFlight.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case response := <-deleted:
+		if response.Code != 204 {
+			t.Fatalf("account deletion failed: %d %s", response.Code, response.Body.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("account deletion did not complete after the report committed")
+	}
 	lifecycleCall(t, r, "GET", "/profile", token, nil, 401)
 	var anonymous bool
-	if err := db.Get(&anonymous, `SELECT reporter_id IS NULL AND description = '' FROM enforcement_alerts WHERE id=$1`, report); err != nil || !anonymous {
-		t.Fatalf("report not anonymized: %v", err)
+	if err := db.Get(&anonymous, `SELECT reporter_id IS NULL AND address IS NULL AND street_name IS NULL AND description = '' FROM enforcement_alerts WHERE id=$1`, report); err != nil || !anonymous {
+		t.Fatalf("enforcement report not anonymized: %v", err)
+	}
+	if err := db.Get(&anonymous, `SELECT reporter_id IS NULL AND address IS NULL AND street_name IS NULL AND description = '' FROM enforcement_alerts WHERE id=$1`, inFlightReportID); err != nil || !anonymous {
+		t.Fatalf("concurrent enforcement report not anonymized: %v", err)
+	}
+	if err := db.Get(&anonymous, `SELECT reporter_id IS NULL AND address IS NULL AND street_name IS NULL AND notes IS NULL FROM parking_spots WHERE id=$1`, spot); err != nil || !anonymous {
+		t.Fatalf("parking report not anonymized: %v", err)
+	}
+	var otherStreet string
+	if err := db.Get(&otherStreet, `SELECT street_name FROM enforcement_alerts WHERE id = $1`, otherReport); err != nil || otherStreet != "other street" {
+		t.Fatalf("another user's report changed: %q %v", otherStreet, err)
 	}
 	var flags int
 	if err := db.Get(&flags, `SELECT flagged_count FROM enforcement_alerts WHERE id = $1`, otherReport); err != nil || flags != 0 {

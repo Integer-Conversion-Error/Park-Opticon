@@ -38,7 +38,7 @@ import { useAppModal } from '../components/AppModal';
 import { getFastLocation } from '../services/locationService';
 import { registerForPushNotifications } from '../services/pushNotifications';
 import { canVerifyReport, VERIFICATION_RADIUS_METERS } from '../services/geo';
-import { loadCachedSettings, reconcileSettings } from '../services/settingsSync';
+import { loadCachedSettingsState, reconcileSettingsState } from '../services/settingsSync';
 import { getMapConfigurationError } from '../services/mapConfiguration';
 import { reconcileParkingSession, resolveParkingSessionForEnd } from '../services/parkingSession';
 
@@ -294,7 +294,8 @@ function ReadyMapScreen({ navigation }) {
   const [locationError, setLocationError] = useState('');
   const [locationLoading, setLocationLoading] = useState(true);
   const [reports, setReports] = useState([]);
-  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+  const [settingsState, setSettingsState] = useState({ settings: DEFAULT_SETTINGS, available: false });
+  const { settings, available: settingsAvailable } = settingsState;
   const [parkingSession, setParkingSession] = useState(null);
   const [isParking, setIsParking] = useState(false);
   const [isUnparking, setIsUnparking] = useState(false);
@@ -359,21 +360,28 @@ function ReadyMapScreen({ navigation }) {
       if (!mounted || refreshing || (AppState.currentState && AppState.currentState !== 'active')) return;
       refreshing = true;
 
-      loadCachedSettings().then((cached) => {
-        if (mounted) setSettings(cached);
-        return reconcileSettings();
+      loadCachedSettingsState().then((cached) => {
+        if (mounted) {
+          setSettingsState((current) => cached.available ? cached : { ...current, available: false });
+        }
+        return reconcileSettingsState();
       }).then((reconciled) => {
-        if (mounted) setSettings(reconciled);
+        if (mounted) {
+          setSettingsState((current) => reconciled.available ? reconciled : { ...current, available: false });
+        }
       }).catch(() => {});
 
+      const reportsRequest = apiAvailable() && location
+        ? (settingsAvailable ? api.nearby(location.latitude, location.longitude, settings.notificationRadiusMeters).then(normalizeFeed) : Promise.resolve([]))
+        : loadReports();
       return Promise.all([
-        apiAvailable() && location ? api.nearby(location.latitude, location.longitude, settings.notificationRadiusMeters).then(normalizeFeed) : loadReports(),
+        reportsRequest.then((reports) => ({ reports }), (error) => ({ error })),
         getPrivateSession(),
         apiAvailable() ? api.activeSession().catch(() => null) : Promise.resolve(null),
         apiAvailable() ? api.notifications().catch(() => null) : Promise.resolve(null),
-      ]).then(([storedReports, storedSession, remoteSessionState, notificationResponse]) => {
+      ]).then(([reportResult, storedSession, remoteSessionState, notificationResponse]) => {
         if (!mounted) return;
-        setReports(storedReports);
+        if (!reportResult.error) setReports(reportResult.reports);
         const hydratedSession = reconcileParkingSession(storedSession, remoteSessionState);
         if (!finishingSessionRef.current && (!sessionHydratedRef.current || activeSessionRef.current !== hydratedSession?.id)) {
           setParkingSession(hydratedSession);
@@ -385,9 +393,11 @@ function ReadyMapScreen({ navigation }) {
           }
         }
         setLatestNotification(notificationResponse?.notifications?.find((item) => (item.read_at === null || item.read_at === undefined) && item.status !== 'read') || null);
-        setSyncError(apiAvailable() ? '' : (apiConfigured
-          ? 'Guest mode: live reports are unavailable.'
-          : 'Offline guest mode: live reports are unavailable.'));
+        setSyncError(reportResult.error
+          ? (reportResult.error.message || 'Live reports are unavailable.')
+          : apiAvailable() ? '' : (apiConfigured
+            ? 'Guest mode: live reports are unavailable.'
+            : 'Offline guest mode: live reports are unavailable.'));
       }).catch((error) => {
         if (mounted) {
           setSyncError(apiConfigured ? (error.message || 'Live reports are unavailable.') : 'Offline guest mode: live reports are unavailable.');
@@ -408,7 +418,7 @@ function ReadyMapScreen({ navigation }) {
       clearInterval(timer);
       appStateSubscription.remove();
     };
-  }, [isFocused, location, settings.notificationRadiusMeters]);
+  }, [isFocused, location, settings.notificationRadiusMeters, settingsAvailable]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 30000);
@@ -417,6 +427,7 @@ function ReadyMapScreen({ navigation }) {
 
   const visibleReports = useMemo(() => reports.filter((report) => isReportVisible(report, now)), [now, reports]);
   const selectedReport = visibleReports.find((report) => report.id === selectedReportId) || null;
+  const reportsUnavailable = apiAvailable() && (!settingsAvailable || Boolean(syncError));
   const localReports = !apiAvailable() || Boolean(syncError);
   const reportSummary = useMemo(() => {
     const enforcement = visibleReports.filter((report) => report.type !== 'parking').length;
@@ -425,7 +436,7 @@ function ReadyMapScreen({ navigation }) {
   }, [visibleReports]);
 
   const enableParkingAlerts = useCallback(async () => {
-    if (!settings.notificationsEnabled || !apiAvailable()) {
+    if (!settingsAvailable || !settings.notificationsEnabled || !apiAvailable()) {
       setAlertsReady(false);
       return;
     }
@@ -442,7 +453,7 @@ function ReadyMapScreen({ navigation }) {
       // Permission and token failures must not interrupt the parking flow.
       setAlertsReady(false);
     }
-  }, [settings.notificationsEnabled]);
+  }, [settings.notificationsEnabled, settingsAvailable]);
 
   useEffect(() => {
     if (!parkingSession) {
@@ -547,7 +558,7 @@ function ReadyMapScreen({ navigation }) {
       }
       if (apiAvailable() && apiSession.id?.includes('-')) {
         await api.endSession(apiSession.id, shareOpenSpot);
-        if (location) {
+        if (location && settingsAvailable) {
           api.nearby(location.latitude, location.longitude, settings.notificationRadiusMeters)
             .then((refreshed) => setReports(normalizeFeed(refreshed)))
             .catch(() => {});
@@ -589,7 +600,16 @@ function ReadyMapScreen({ navigation }) {
     }
   };
 
-  const handleUnpark = () => finishSession(parkingSession, settings.announceOpenSpotAfterUnparking);
+  const handleUnpark = () => {
+    if (apiAvailable() && !settingsAvailable) {
+      showModal('Unpark', 'Your sharing preference is unavailable. Share this open spot?', [
+        { text: 'Unpark', onPress: () => finishSession(parkingSession, false) },
+        { text: 'Unpark & share', onPress: () => finishSession(parkingSession, true) },
+      ]);
+      return;
+    }
+    finishSession(parkingSession, settings.announceOpenSpotAfterUnparking);
+  };
 
   const acknowledgeNotification = async () => {
     const notification = latestNotification;
@@ -684,6 +704,8 @@ function ReadyMapScreen({ navigation }) {
             icon: 'shield-checkmark-outline',
             text: !apiAvailable() || syncError
               ? 'Parked · saved locally'
+              : !settingsAvailable
+                ? 'Alerts unavailable'
               : !settings.notificationsEnabled
                 ? 'Alerts off'
                 : alertsReady
@@ -733,8 +755,9 @@ function ReadyMapScreen({ navigation }) {
         {status ? <MapStatusPill {...status} /> : null}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`View ${visibleReports.length} ${localReports ? 'saved' : 'nearby'} reports`}
-          accessibilityHint="Opens the nearby reports sheet"
+          accessibilityLabel={reportsUnavailable ? 'Nearby reports unavailable' : `View ${visibleReports.length} ${localReports ? 'saved' : 'nearby'} reports`}
+          accessibilityHint={reportsUnavailable ? undefined : 'Opens the nearby reports sheet'}
+          disabled={reportsUnavailable}
           onPress={() => {
             setSelectedReportId(null);
             setReportsModalVisible(true);
@@ -746,10 +769,10 @@ function ReadyMapScreen({ navigation }) {
           </View>
           <View style={styles.nearbyReportsCopy}>
             <Text numberOfLines={1} style={styles.nearbyReportsTitle}>
-              {visibleReports.length} {localReports ? 'saved' : 'nearby'} report{visibleReports.length === 1 ? '' : 's'}
+              {reportsUnavailable ? 'Nearby reports unavailable' : `${visibleReports.length} ${localReports ? 'saved' : 'nearby'} report${visibleReports.length === 1 ? '' : 's'}`}
             </Text>
             <Text numberOfLines={1} style={styles.nearbyReportsSubtitle}>
-              {localReports ? 'Saved on this device' : reportSummary || 'No community reports nearby'}
+              {reportsUnavailable ? (syncError ? 'Try again when online' : 'Settings are unavailable') : localReports ? 'Saved on this device' : reportSummary || 'No community reports nearby'}
             </Text>
           </View>
           <Ionicons name="chevron-forward" size={16} color={theme.colors.textMuted} />

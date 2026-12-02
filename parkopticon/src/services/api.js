@@ -154,18 +154,26 @@ export const api = {
     await saveTokens(response);
     return response;
   },
-  logout: async () => {
-    const generation = getSessionGeneration();
+  logout: async (expectedGeneration = getSessionGeneration()) => {
+    const generation = expectedGeneration;
+    if (generation !== getSessionGeneration()) throw accountChanged();
+    const refreshToken = await getRefreshToken();
+    if (generation !== getSessionGeneration()) throw accountChanged();
+    let remoteRevoked = false;
     try {
-      const refreshToken = await getRefreshToken();
       await request('/api/v1/auth/logout', {
         method: 'POST',
         body: JSON.stringify({ refresh_token: refreshToken }),
       }, false, null, generation);
+      remoteRevoked = true;
+    } catch (error) {
+      if (error?.code === 'account_changed') throw error;
+      // Signing out locally must remain possible when the server is offline.
     } finally {
       const cleared = await clearTokensForSession(generation);
       if (cleared === null || cleared !== getSessionGeneration()) throw accountChanged();
     }
+    return { remoteRevoked };
   },
   logoutAll: async () => {
     const generation = getSessionGeneration();
