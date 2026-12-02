@@ -25,14 +25,14 @@ const socialUserColumns = `
 	enforcement_alerts_enabled, parking_radius_miles,
 	notification_radius_meters, ask_about_enforcement_after_parking,
 	announce_open_spot_after_unparking, email_verified, is_active, is_admin,
-	mfa_enabled, created_at, updated_at, last_login_at`
+	mfa_enabled, auth_version, created_at, updated_at, last_login_at`
 
 const qualifiedSocialUserColumns = `
 	users.id, users.email, users.username, users.full_name, users.karma_points, users.notifications_enabled,
 	users.enforcement_alerts_enabled, users.parking_radius_miles,
 	users.notification_radius_meters, users.ask_about_enforcement_after_parking,
 	users.announce_open_spot_after_unparking, users.email_verified, users.is_active, users.is_admin,
-	users.mfa_enabled, users.created_at, users.updated_at, users.last_login_at`
+	users.mfa_enabled, users.auth_version, users.created_at, users.updated_at, users.last_login_at`
 
 type OAuthChallengeRequest struct {
 	Provider string `json:"provider"`
@@ -48,6 +48,7 @@ type OAuthCredentialRequest struct {
 }
 
 type OAuthReauthenticationRequest struct {
+	Purpose           string `json:"purpose"`
 	Password          string `json:"password"`
 	MFACode           string `json:"mfa_code"`
 	Provider          string `json:"provider"`
@@ -161,6 +162,9 @@ func (h *AuthHandler) OAuthSignIn(c *gin.Context) {
 			Error(c, http.StatusInternalServerError, "social_sign_in_failed", "Unable to sign in right now")
 			return
 		}
+	} else if errors.Is(err, errOAuthIdentityDisappeared) {
+		Error(c, http.StatusConflict, "social_sign_in_retry", "This sign-in changed. Please try again.")
+		return
 	} else if err != nil {
 		Error(c, http.StatusInternalServerError, "social_sign_in_failed", "Unable to sign in right now")
 		return
@@ -231,6 +235,13 @@ func (h *AuthHandler) ReauthenticateForOAuthLink(c *gin.Context) {
 	var req OAuthReauthenticationRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		BadRequest(c, "invalid_reauthentication_request", "A current password or linked sign-in method is required")
+		return
+	}
+	if req.Purpose == "" {
+		req.Purpose = "link"
+	}
+	if req.Purpose != "link" && req.Purpose != "delete" {
+		BadRequest(c, "invalid_reauthentication_request", "Invalid security confirmation purpose")
 		return
 	}
 
@@ -310,9 +321,9 @@ func (h *AuthHandler) ReauthenticateForOAuthLink(c *gin.Context) {
 	}
 	expiresAt := time.Now().UTC().Add(h.cfg.OAuth.LinkReauthExpiry)
 	if _, err = tx.ExecContext(c.Request.Context(), `
-		INSERT INTO oauth_link_reauth_tokens (user_id, token_hash, expires_at)
-		VALUES ($1, $2, $3)
-	`, userID, auth.HashToken(reauthToken), expiresAt); err != nil {
+		INSERT INTO oauth_link_reauth_tokens (user_id, token_hash, expires_at, purpose)
+		VALUES ($1, $2, $3, $4)
+	`, userID, auth.HashToken(reauthToken), expiresAt, req.Purpose); err != nil {
 		Error(c, http.StatusInternalServerError, "reauthentication_failed", "Unable to confirm your account")
 		return
 	}
@@ -355,6 +366,22 @@ func (h *AuthHandler) LinkOAuthIdentity(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
+	// Account deletion locks users before cascading identity and proof rows.
+	// Acquire the same lock before consuming the proof or linking an identity.
+	var authVersion int64
+	err = tx.GetContext(c.Request.Context(), &authVersion, `SELECT auth_version FROM users WHERE id = $1 AND is_active = true FOR UPDATE`, userID)
+	if err == sql.ErrNoRows {
+		Error(c, http.StatusUnauthorized, "account_inactive", "Invalid or expired token")
+		return
+	}
+	if err != nil {
+		Error(c, http.StatusInternalServerError, "identity_link_failed", "Unable to link this sign-in method")
+		return
+	}
+	if issuedVersion, ok := c.Get("auth_version"); ok && issuedVersion != authVersion {
+		Error(c, http.StatusUnauthorized, "session_revoked", "Invalid or expired token")
+		return
+	}
 	if !consumeOAuthLinkReauthToken(c, tx, userID, req.ReauthToken) {
 		return
 	}
@@ -481,15 +508,37 @@ func (h *AuthHandler) verifyOAuthCredential(c *gin.Context, req OAuthCredentialR
 	return nil, false
 }
 
+var errOAuthIdentityDisappeared = errors.New("linked identity disappeared while signing in")
+
 func findUserByOAuthIdentity(c *gin.Context, tx *sqlx.Tx, identity *auth.SocialIdentity) (*models.User, error) {
+	// Resolve the owner without locking the identity, then lock the user first.
+	// Recheck the identity after acquiring the user lock to handle concurrent
+	// deletion without issuing a session for an identity that disappeared.
+	var userID uuid.UUID
+	err := tx.GetContext(c.Request.Context(), &userID, `
+		SELECT user_id FROM oauth_identities WHERE provider = $1 AND provider_subject = $2
+	`, identity.Provider, identity.Subject)
+	if err != nil {
+		return nil, err
+	}
+	var lockedUser uuid.UUID
+	if err := tx.GetContext(c.Request.Context(), &lockedUser, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, userID); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, errOAuthIdentityDisappeared
+		}
+		return nil, err
+	}
 	user := &models.User{}
-	err := tx.GetContext(c.Request.Context(), user, `
+	err = tx.GetContext(c.Request.Context(), user, `
 		SELECT `+qualifiedSocialUserColumns+`
 		FROM oauth_identities identities
 		JOIN users ON users.id = identities.user_id
-		WHERE identities.provider = $1 AND identities.provider_subject = $2
-		FOR UPDATE OF identities, users
-	`, identity.Provider, identity.Subject)
+		WHERE identities.provider = $1 AND identities.provider_subject = $2 AND users.id = $3
+		FOR UPDATE OF identities
+	`, identity.Provider, identity.Subject, userID)
+	if err == sql.ErrNoRows {
+		return nil, errOAuthIdentityDisappeared
+	}
 	return user, err
 }
 
@@ -535,7 +584,7 @@ func (h *AuthHandler) createUserForOAuthIdentity(c *gin.Context, tx *sqlx.Tx, id
 func (h *AuthHandler) authResponseForUserTx(c *gin.Context, tx *sqlx.Tx, user *models.User) (*AuthResponse, error) {
 	accessToken, err := auth.GenerateAccessToken(
 		user.ID, user.Email, user.Username, user.IsAdmin,
-		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry,
+		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry, user.AuthVersion,
 	)
 	if err != nil {
 		return nil, err
@@ -584,6 +633,7 @@ func consumeOAuthLinkReauthToken(c *gin.Context, tx *sqlx.Tx, userID uuid.UUID, 
 		UPDATE oauth_link_reauth_tokens
 		SET used_at = CURRENT_TIMESTAMP
 		WHERE user_id = $1
+		  AND purpose = 'link'
 		  AND token_hash = $2
 		  AND used_at IS NULL
 		  AND expires_at > CURRENT_TIMESTAMP

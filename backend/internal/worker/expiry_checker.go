@@ -49,13 +49,14 @@ func (w *ExpiryChecker) run() {
 
 func (w *ExpiryChecker) cleanupPrivateData() {
 	statements := []string{
+		`DELETE FROM request_rate_limits WHERE expires_at < CURRENT_TIMESTAMP`,
 		`DELETE FROM parking_sessions WHERE is_active = false AND ended_at < CURRENT_TIMESTAMP - INTERVAL '30 days'`,
 		`DELETE FROM notifications WHERE created_at < CURRENT_TIMESTAMP - INTERVAL '30 days' AND (read_at IS NOT NULL OR status = 'read')`,
 		`DELETE FROM account_tokens WHERE expires_at < CURRENT_TIMESTAMP OR used_at < CURRENT_TIMESTAMP - INTERVAL '7 days'`,
 		`DELETE FROM user_sessions WHERE (revoked_at IS NOT NULL AND revoked_at < CURRENT_TIMESTAMP - INTERVAL '30 days') OR expires_at < CURRENT_TIMESTAMP - INTERVAL '30 days'`,
 		`DELETE FROM user_mfa_recovery_codes WHERE used_at IS NOT NULL AND used_at < CURRENT_TIMESTAMP - INTERVAL '180 days'`,
-		`UPDATE parking_spots SET reporter_id = NULL, notes = NULL, address = NULL WHERE expires_at < CURRENT_TIMESTAMP - INTERVAL '90 days' AND (reporter_id IS NOT NULL OR notes IS NOT NULL OR address IS NOT NULL)`,
-		`UPDATE enforcement_alerts SET reporter_id = NULL, description = '' , address = NULL WHERE expires_at < CURRENT_TIMESTAMP - INTERVAL '90 days' AND (reporter_id IS NOT NULL OR description <> '' OR address IS NOT NULL)`,
+		`UPDATE parking_spots SET reporter_id = NULL, notes = NULL, address = NULL, street_name = NULL WHERE expires_at < CURRENT_TIMESTAMP - INTERVAL '90 days' AND (reporter_id IS NOT NULL OR notes IS NOT NULL OR address IS NOT NULL OR street_name IS NOT NULL)`,
+		`UPDATE enforcement_alerts SET reporter_id = NULL, description = '', address = NULL, street_name = NULL WHERE expires_at < CURRENT_TIMESTAMP - INTERVAL '90 days' AND (reporter_id IS NOT NULL OR description <> '' OR address IS NOT NULL OR street_name IS NOT NULL)`,
 		`DELETE FROM audit_logs WHERE created_at < CURRENT_TIMESTAMP - INTERVAL '180 days'`,
 	}
 	for _, statement := range statements {

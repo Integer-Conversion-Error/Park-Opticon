@@ -50,8 +50,6 @@ export const verifyMFA = (code) => api.post('/auth/mfa/verify', { code });
 
 // Users
 export const getUsers = () => api.get('/admin/users');
-export const getUserById = (id) => api.get(`/admin/users/${id}`);
-export const getUserStats = () => api.get('/admin/stats/users');
 
 // Parking Spots
 export const getParkingSpots = () => api.get('/admin/parking-spots');
@@ -74,12 +72,9 @@ export const createTemplate = (data) => api.post('/admin/templates', data);
 export const updateTemplate = (id, data) => api.put(`/admin/templates/${id}`, data);
 export const deleteTemplate = (id) => api.delete(`/admin/templates/${id}`);
 
-// Enforcement Alerts
-export const getEnforcementAlerts = () => api.get('/admin/enforcement-alerts');
-
-// Statistics
-export const getOverallStats = () => api.get('/admin/stats/overview');
-export const getReportStats = () => api.get('/admin/stats/reports');
-export const getTicketStats = () => api.get('/admin/stats/tickets');
+// Dashboard and report moderation
+export const getDashboard = () => api.get('/admin/dashboard');
+export const getFlaggedReports = (offset = 0) => api.get('/admin/flagged-reports', { params: { limit: 50, offset } });
+export const resolveFlaggedReport = (kind, id) => api.post(`/admin/flagged-reports/${kind}/${id}/resolve`);
 
 export default api;

@@ -10,8 +10,8 @@ const loadAPI = async (url) => {
   const module = new vm.SourceTextModule(source, { context });
   await module.link((name) => {
     const names = name === './secureStorage'
-      ? ['clearTokens', 'getAccessToken', 'getRefreshToken', 'saveTokens']
-      : ['emitSignedOut'];
+      ? ['clearTokensForSession', 'getAccessToken', 'getRefreshToken', 'getSessionGeneration', 'saveRefreshedTokens', 'saveTokens']
+      : name === './accountSettingsStorage' ? ['clearAccountSettings'] : ['emitSignedOut'];
     return new vm.SyntheticModule(names, function () {
       for (const key of names) this.setExport(key, unexpected);
     }, { context });
@@ -43,6 +43,7 @@ const loadWorkingAPI = async (fetch) => {
   let accessToken = 'old-access';
   let refreshToken = 'old-refresh';
   let signedOut = 0;
+  let generation = 1;
   const context = vm.createContext({
     process: { env: { EXPO_PUBLIC_API_URL: 'https://api.example.test' } },
     fetch,
@@ -54,12 +55,20 @@ const loadWorkingAPI = async (fetch) => {
   await module.link((name) => {
     const exports = name === './secureStorage'
       ? {
-          clearTokens: async () => { accessToken = null; refreshToken = null; },
+          clearTokensForSession: async (expected, token) => {
+            if (generation !== expected || (token !== undefined && token !== refreshToken)) return null;
+            generation++; accessToken = null; refreshToken = null; return generation;
+          },
           getAccessToken: async () => accessToken,
           getRefreshToken: async () => refreshToken,
-          saveTokens: async (tokens) => { accessToken = tokens.access_token; refreshToken = tokens.refresh_token; },
+          getSessionGeneration: () => generation,
+          saveRefreshedTokens: async (tokens, expected, token) => {
+            if (expected !== generation || token !== refreshToken) return false;
+            accessToken = tokens.access_token; refreshToken = tokens.refresh_token; return true;
+          },
+          saveTokens: async (tokens) => { generation++; accessToken = tokens.access_token; refreshToken = tokens.refresh_token; },
         }
-      : { emitSignedOut: () => { signedOut++; } };
+      : name === './accountSettingsStorage' ? { clearAccountSettings: async () => {} } : { emitSignedOut: () => { signedOut++; } };
     return new vm.SyntheticModule(Object.keys(exports), function () {
       for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
     }, { context });
@@ -100,4 +109,88 @@ test('refresh failure signs out and clears both tokens', async () => {
   const { api, state } = await loadWorkingAPI(fetch);
   await assert.rejects(api.profile(), { status: 401 });
   assert.deepEqual(state(), { accessToken: null, refreshToken: null, signedOut: 1 });
+});
+
+test('a late successful refresh cannot replace a newer login', async () => {
+  let finishRefresh;
+  let refreshStarted;
+  const started = new Promise((resolve) => { refreshStarted = resolve; });
+  const fetch = async (url) => {
+    if (url.endsWith('/auth/refresh')) {
+      refreshStarted();
+      return new Promise((resolve) => { finishRefresh = resolve; });
+    }
+    if (url.endsWith('/auth/login')) return response(200, { access_token: 'b-access', refresh_token: 'b-refresh' });
+    return response(401, { error: 'expired' });
+  };
+  const { api, state } = await loadWorkingAPI(fetch);
+  const oldRequest = api.profile();
+  await started;
+  await api.login({ email: 'b@example.test', password: 'secret' });
+  finishRefresh(response(200, { access_token: 'a-new', refresh_token: 'a-new-refresh' }));
+  await assert.rejects(oldRequest, { code: 'account_changed' });
+  assert.deepEqual(state(), { accessToken: 'b-access', refreshToken: 'b-refresh', signedOut: 0 });
+});
+
+test('a late failed refresh cannot clear or sign out a newer login', async () => {
+  let finishRefresh;
+  let refreshStarted;
+  const started = new Promise((resolve) => { refreshStarted = resolve; });
+  const fetch = async (url) => {
+    if (url.endsWith('/auth/refresh')) {
+      refreshStarted();
+      return new Promise((resolve) => { finishRefresh = resolve; });
+    }
+    if (url.endsWith('/auth/login')) return response(200, { access_token: 'b-access', refresh_token: 'b-refresh' });
+    return response(401, { error: 'expired' });
+  };
+  const { api, state } = await loadWorkingAPI(fetch);
+  const oldRequest = api.profile();
+  await started;
+  await api.login({ email: 'b@example.test', password: 'secret' });
+  finishRefresh(response(401, { error: 'revoked' }));
+  await assert.rejects(oldRequest, { code: 'account_changed' });
+  assert.deepEqual(state(), { accessToken: 'b-access', refreshToken: 'b-refresh', signedOut: 0 });
+});
+
+test('a 401 from an old session is never retried as the new account', async () => {
+  let finishOldRequest;
+  let oldStarted;
+  const started = new Promise((resolve) => { oldStarted = resolve; });
+  const calls = [];
+  const fetch = async (url, options) => {
+    calls.push({ url, authorization: options.headers.Authorization });
+    if (url.endsWith('/auth/login')) return response(200, { access_token: 'b-access', refresh_token: 'b-refresh' });
+    oldStarted();
+    return new Promise((resolve) => { finishOldRequest = resolve; });
+  };
+  const { api, state } = await loadWorkingAPI(fetch);
+  const oldRequest = api.profile();
+  await started;
+  await api.login({ email: 'b@example.test', password: 'secret' });
+  finishOldRequest(response(401, { error: 'expired' }));
+  await assert.rejects(oldRequest, { code: 'account_changed' });
+  assert.equal(calls.filter((item) => item.url.endsWith('/profile')).length, 1);
+  assert.deepEqual(state(), { accessToken: 'b-access', refreshToken: 'b-refresh', signedOut: 0 });
+});
+
+test('a late logout response cannot clear a newer login', async () => {
+  let finishLogout;
+  let logoutStarted;
+  const started = new Promise((resolve) => { logoutStarted = resolve; });
+  const fetch = async (url) => {
+    if (url.endsWith('/auth/logout')) {
+      logoutStarted();
+      return new Promise((resolve) => { finishLogout = resolve; });
+    }
+    if (url.endsWith('/auth/login')) return response(200, { access_token: 'b-access', refresh_token: 'b-refresh' });
+    throw new Error('Unexpected request');
+  };
+  const { api, state } = await loadWorkingAPI(fetch);
+  const oldLogout = api.logout();
+  await started;
+  await api.login({ email: 'b@example.test', password: 'secret' });
+  finishLogout(response(204, null));
+  await assert.rejects(oldLogout, { code: 'account_changed' });
+  assert.deepEqual(state(), { accessToken: 'b-access', refreshToken: 'b-refresh', signedOut: 0 });
 });

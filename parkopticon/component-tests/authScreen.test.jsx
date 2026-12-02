@@ -7,7 +7,7 @@ import { getSocialAuthPayload } from '../src/services/socialAuth';
 
 jest.mock('@expo/vector-icons', () => ({ Ionicons: () => null }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
-jest.mock('../src/services/api', () => ({ api: { login: jest.fn(), register: jest.fn(), socialLogin: jest.fn() } }));
+jest.mock('../src/services/api', () => ({ api: { login: jest.fn(), register: jest.fn(), socialLogin: jest.fn(), requestPasswordReset: jest.fn(), confirmPasswordReset: jest.fn() } }));
 jest.mock('../src/services/socialAuth', () => ({
   getSocialAuthPayload: jest.fn(),
   isGoogleSignInSupported: () => true,
@@ -26,6 +26,8 @@ beforeEach(() => {
   api.login.mockResolvedValue({});
   api.register.mockResolvedValue({});
   api.socialLogin.mockResolvedValue({});
+  api.requestPasswordReset.mockResolvedValue({});
+  api.confirmPasswordReset.mockResolvedValue({});
 });
 
 const screen = () => render(<AuthScreen onAuthenticated={onAuthenticated} onGuest={onGuest} />);
@@ -66,5 +68,19 @@ test('Google provider failure is reported without authenticating', async () => {
   await userEvent.press(view.getByRole('button', { name: 'Continue with Google' }));
   await waitFor(() => expect(showModal).toHaveBeenCalledWith('Could not continue with Google', 'native provider unavailable'));
   expect(api.socialLogin).not.toHaveBeenCalled();
+  expect(onAuthenticated).not.toHaveBeenCalled();
+});
+
+test('password recovery requests a code and submits the new password and optional MFA', async () => {
+  const view = await screen();
+  await fireEvent.changeText(view.getByLabelText('Email'), 'driver@example.com');
+  await userEvent.press(view.getByText('Forgot password?'));
+  await userEvent.press(view.getByText('Send reset code'));
+  await waitFor(() => expect(api.requestPasswordReset).toHaveBeenCalledWith('driver@example.com'));
+  await fireEvent.changeText(view.getByLabelText('Reset code'), 'recovery-code-from-email');
+  await fireEvent.changeText(view.getByLabelText('New password'), 'new-password-123');
+  await fireEvent.changeText(view.getByLabelText('Authenticator or recovery code (if enabled)'), '123456');
+  await userEvent.press(view.getByRole('button', { name: 'Reset password' }));
+  await waitFor(() => expect(api.confirmPasswordReset).toHaveBeenCalledWith({ code: 'recovery-code-from-email', password: 'new-password-123', mfa_code: '123456' }));
   expect(onAuthenticated).not.toHaveBeenCalled();
 });

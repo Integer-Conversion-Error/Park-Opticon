@@ -9,6 +9,7 @@ import { api, apiAvailable } from '../services/api';
 import { getFastLocation } from '../services/locationService';
 
 const MAX_REPORT_ACCURACY_METERS = 50;
+const MAX_REPORT_LOCATION_AGE_MS = 60 * 1000;
 
 const REPORT_TYPES = [
   { value: 'chalking', icon: 'create-outline', title: 'Chalking', colorKey: 'secondaryDark' },
@@ -19,10 +20,14 @@ const toReportLocation = (position) => ({
   latitude: position.coords.latitude,
   longitude: position.coords.longitude,
   accuracy: position.coords.accuracy,
+  timestamp: position.timestamp,
 });
 
 const isAccurateEnough = (location) => (
-  location && (!location.accuracy || location.accuracy <= MAX_REPORT_ACCURACY_METERS)
+  location && Number.isFinite(location.latitude) && Number.isFinite(location.longitude) &&
+  Number.isFinite(location.accuracy) && location.accuracy >= 0 &&
+  location.accuracy <= MAX_REPORT_ACCURACY_METERS && Number.isFinite(location.timestamp) &&
+  location.timestamp <= Date.now() && Date.now() - location.timestamp <= MAX_REPORT_LOCATION_AGE_MS
 );
 
 export default function ReportEnforcementScreen({ navigation, route }) {
@@ -38,7 +43,7 @@ export default function ReportEnforcementScreen({ navigation, route }) {
 
   const getReportLocation = useCallback(async () => {
     try {
-      return toReportLocation(await getFastLocation({ allowStaleFallback: true }));
+      return toReportLocation(await getFastLocation({ requiredAccuracy: MAX_REPORT_ACCURACY_METERS, highAccuracy: true }));
     } catch {
       return null;
     }

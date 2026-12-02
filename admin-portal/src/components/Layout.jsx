@@ -5,7 +5,7 @@ import {
   MapIcon, 
   MapPinIcon,
   DocumentDuplicateIcon,
-  ChartBarIcon,
+  FlagIcon,
   ArrowRightOnRectangleIcon 
 } from '@heroicons/react/24/outline';
 
@@ -15,7 +15,7 @@ const navigation = [
   { name: 'Parking Spots', href: '/parking-spots', icon: MapPinIcon },
   { name: 'Map Manager', href: '/map', icon: MapIcon },
   { name: 'Templates', href: '/templates', icon: DocumentDuplicateIcon },
-  { name: 'Analytics', href: '/analytics', icon: ChartBarIcon },
+  { name: 'Flagged reports', href: '/moderation', icon: FlagIcon },
 ];
 
 export default function Layout({ onLogout }) {

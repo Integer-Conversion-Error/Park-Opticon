@@ -162,6 +162,9 @@ func (h *ParkingSessionHandler) End(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
+	if !lockUserForDependentWrite(c, tx, userID) {
+		return
+	}
 
 	now := time.Now().UTC()
 	session := &models.ParkingSession{}
@@ -263,6 +266,9 @@ func (h *ParkingSessionHandler) SubmitFeedback(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
+	if !lockUserForDependentWrite(c, tx, userID) {
+		return
+	}
 
 	var sessionStartedAt time.Time
 	err = tx.GetContext(c.Request.Context(), &sessionStartedAt, `

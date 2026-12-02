@@ -68,6 +68,9 @@ func (h *VerificationHandler) verify(c *gin.Context, reportType, table, activeSt
 		return
 	}
 	defer tx.Rollback()
+	if !lockUserForDependentWrite(c, tx, userID) {
+		return
+	}
 
 	var exists bool
 	existsQuery := `SELECT EXISTS(

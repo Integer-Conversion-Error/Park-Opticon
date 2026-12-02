@@ -10,18 +10,30 @@ const secureOptions = {
 };
 
 const canPersistSecurely = Platform.OS !== 'web';
+let sessionGeneration = 0;
+let tokenOperation = Promise.resolve();
 
-export const getAccessToken = () => (canPersistSecurely ? SecureStore.getItemAsync(ACCESS_TOKEN_KEY) : Promise.resolve(null));
+// Serialize credential reads and writes: access and refresh tokens are a pair,
+// and an old network response must not replace a newer signed-in session.
+const withTokenLock = (operation) => {
+  const next = tokenOperation.catch(() => {}).then(operation);
+  tokenOperation = next;
+  return next;
+};
 
-export const getRefreshToken = () => (canPersistSecurely ? SecureStore.getItemAsync(REFRESH_TOKEN_KEY) : Promise.resolve(null));
+export const getSessionGeneration = () => sessionGeneration;
 
-export const saveTokens = async ({ access_token: accessToken, refresh_token: refreshToken }) => {
+export const getAccessToken = () => withTokenLock(() => (canPersistSecurely ? SecureStore.getItemAsync(ACCESS_TOKEN_KEY) : null));
+
+export const getRefreshToken = () => withTokenLock(() => (canPersistSecurely ? SecureStore.getItemAsync(REFRESH_TOKEN_KEY) : null));
+
+const writeTokens = async ({ access_token: accessToken, refresh_token: refreshToken }) => {
   if (!canPersistSecurely) return;
   if (accessToken) await SecureStore.setItemAsync(ACCESS_TOKEN_KEY, accessToken, secureOptions);
   if (refreshToken) await SecureStore.setItemAsync(REFRESH_TOKEN_KEY, refreshToken, secureOptions);
 };
 
-export const clearTokens = async () => {
+const deleteTokens = async () => {
   if (!canPersistSecurely) return;
   await Promise.all([
     SecureStore.deleteItemAsync(ACCESS_TOKEN_KEY),
@@ -29,6 +41,35 @@ export const clearTokens = async () => {
     SecureStore.deleteItemAsync(PRIVATE_SESSION_KEY),
   ]);
 };
+
+export const saveTokens = (tokens) => {
+  sessionGeneration += 1;
+  return withTokenLock(() => writeTokens(tokens));
+};
+
+export const clearTokens = () => {
+  sessionGeneration += 1;
+  return withTokenLock(deleteTokens);
+};
+
+export const saveRefreshedTokens = (tokens, expectedGeneration, expectedRefreshToken) => withTokenLock(async () => {
+  if (sessionGeneration !== expectedGeneration || !canPersistSecurely) return false;
+  const currentRefreshToken = await SecureStore.getItemAsync(REFRESH_TOKEN_KEY);
+  if (sessionGeneration !== expectedGeneration || currentRefreshToken !== expectedRefreshToken) return false;
+  await writeTokens(tokens);
+  return sessionGeneration === expectedGeneration;
+});
+
+// Returns the generation of the cleared session, or null if a newer login won.
+export const clearTokensForSession = (expectedGeneration, expectedRefreshToken) => withTokenLock(async () => {
+  if (sessionGeneration !== expectedGeneration) return null;
+  const currentRefreshToken = canPersistSecurely ? await SecureStore.getItemAsync(REFRESH_TOKEN_KEY) : null;
+  if (sessionGeneration !== expectedGeneration || (expectedRefreshToken !== undefined && currentRefreshToken !== expectedRefreshToken)) return null;
+  sessionGeneration += 1;
+  const clearedGeneration = sessionGeneration;
+  await deleteTokens();
+  return clearedGeneration;
+});
 
 export const getPrivateSession = async () => {
   if (!canPersistSecurely) return null;

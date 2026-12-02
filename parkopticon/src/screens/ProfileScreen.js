@@ -9,6 +9,7 @@ import { useThemedStyles } from '../theme';
 import { Button, Input } from '../components';
 import { apiAvailable, api } from '../services/api';
 import { emitSignedOut } from '../services/authEvents';
+import { getSessionGeneration } from '../services/secureStorage';
 import { getSocialAuthPayload, isGoogleSignInSupported, isSocialAuthCancelled, socialProviderLabels } from '../services/socialAuth';
 import { useAppModal } from '../components/AppModal';
 
@@ -248,10 +249,18 @@ export default function ProfileScreen({ navigation }) {
         : await getSocialAuthPayload(method);
       const response = await api.reauthenticate({
         ...credential,
+        ...(targetProvider === 'delete' ? { purpose: 'delete' } : {}),
         ...(normalizedMFACode ? { mfa_code: normalizedMFACode } : {}),
       });
       if (!response?.reauthentication_token) {
         throw new Error('Could not confirm your account. Please try again.');
+      }
+      if (targetProvider === 'delete') {
+        await api.deleteAccount(response.reauthentication_token);
+        resetLinkFlow();
+        emitSignedOut();
+        showModal('Account deleted', 'Your account and private data have been deleted. Anonymous community reports remain.');
+        return;
       }
       setLinkFlow((current) => (
         current?.targetProvider === targetProvider
@@ -348,12 +357,47 @@ export default function ProfileScreen({ navigation }) {
   };
 
   const signOut = async () => {
-    if (apiAvailable()) {
-      await api.updatePushToken(null).catch(() => {});
-      await api.logout();
+    const generation = getSessionGeneration();
+    try {
+      let remoteRevoked = true;
+      if (apiAvailable()) {
+        await api.updatePushToken(null).catch((error) => {
+          if (error?.code === 'account_changed') throw error;
+        });
+        const result = await api.logout(generation);
+        remoteRevoked = result.remoteRevoked;
+      }
+      emitSignedOut();
+      showModal('Signed out', remoteRevoked
+        ? 'Your local private session data was cleared.'
+        : 'Signed out on this device. The server session could not be revoked.');
+    } catch (error) {
+      if (error?.code !== 'account_changed') showModal('Could not sign out', 'Couldn’t clear your local session. Try again.');
     }
-    emitSignedOut();
-    showModal('Signed out', 'Your local private session data was cleared.');
+  };
+
+  const signOutEverywhere = async () => {
+    try {
+      await api.logoutAll();
+      emitSignedOut();
+      showModal('Signed out', 'You have been signed out on all devices.');
+    } catch {
+      showModal('Could not sign out everywhere', 'Check your connection and try again.');
+    }
+  };
+
+  const startAccountDeletion = () => {
+    if (!profile || identitiesLoading || identitiesError) {
+      showModal('Account details unavailable', 'Wait for your account details to load and try again.');
+      return;
+    }
+    showModal('Delete account?', 'Your private account data will be deleted. Community reports will remain without your identity. This cannot be undone.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Continue', style: 'destructive', onPress: () => {
+        setReauthPassword(''); setMfaCode(''); setLinkFlowError('');
+        setLinkFlow({ targetProvider: 'delete', stage: 'reauthentication', reauthenticationToken: '' });
+      } },
+    ]);
   };
 
   const openSupportEmail = () => {
@@ -561,6 +605,21 @@ export default function ProfileScreen({ navigation }) {
           </Pressable>
         </View>
 
+        {!guestMode ? <View style={styles.card}>
+          <Pressable accessibilityRole="button" onPress={() => showModal('Sign out everywhere?', 'This signs you out and turns off notifications on all your devices.', [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Sign out', style: 'destructive', onPress: signOutEverywhere },
+          ])} style={styles.accountRow}>
+            <Ionicons name="log-out-outline" size={21} color={theme.colors.textSecondary} />
+            <View style={styles.rowCopy}><Text style={styles.rowTitle}>Sign out everywhere</Text></View>
+          </Pressable>
+          <View style={styles.rowBorder} />
+          <Pressable accessibilityRole="button" onPress={startAccountDeletion} style={styles.accountRow}>
+            <Ionicons name="trash-outline" size={21} color={theme.colors.textSecondary} />
+            <View style={styles.rowCopy}><Text style={styles.rowTitle}>Delete account</Text></View>
+          </Pressable>
+        </View> : null}
+
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={guestMode ? 'Leave guest mode' : 'Sign out'}
@@ -589,7 +648,9 @@ export default function ProfileScreen({ navigation }) {
               </Text>
               <Text style={styles.reauthText}>
                 {linkFlow?.stage === 'reauthentication'
-                  ? `Confirm your account before connecting ${socialProviderLabels[linkFlow?.targetProvider]}. This check expires shortly.`
+                  ? linkFlow?.targetProvider === 'delete'
+                    ? 'Confirm your account to delete it. Anonymous community reports will remain.'
+                    : `Confirm your account before connecting ${socialProviderLabels[linkFlow?.targetProvider]}. This check expires shortly.`
                   : `Security check complete. Continue with ${socialProviderLabels[linkFlow?.targetProvider]} to prove you control the account you are linking.`}
               </Text>
 
@@ -599,6 +660,7 @@ export default function ProfileScreen({ navigation }) {
                     <>
                       <Input
                         label="Current password"
+                        accessibilityLabel="Current password"
                         value={reauthPassword}
                         onChangeText={setReauthPassword}
                         placeholder="Enter your password"
@@ -612,6 +674,7 @@ export default function ProfileScreen({ navigation }) {
                       {mfaRequired ? (
                         <Input
                           label="Authenticator or recovery code"
+                          accessibilityLabel="Authenticator or recovery code"
                           value={mfaCode}
                           onChangeText={setMfaCode}
                           placeholder="Enter your code"
@@ -649,6 +712,7 @@ export default function ProfileScreen({ navigation }) {
                       {mfaRequired ? (
                         <Input
                           label="Authenticator or recovery code"
+                          accessibilityLabel="Authenticator or recovery code"
                           value={mfaCode}
                           onChangeText={setMfaCode}
                           placeholder="Enter your code"

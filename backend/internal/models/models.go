@@ -33,6 +33,7 @@ type User struct {
 	EmailVerified bool       `json:"email_verified" db:"email_verified"`
 	IsActive      bool       `json:"is_active" db:"is_active"`
 	IsAdmin       bool       `json:"is_admin" db:"is_admin"`
+	AuthVersion   int64      `json:"-" db:"auth_version"`
 	CreatedAt     time.Time  `json:"created_at" db:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at" db:"updated_at"`
 	LastLoginAt   *time.Time `json:"last_login_at,omitempty" db:"last_login_at"`

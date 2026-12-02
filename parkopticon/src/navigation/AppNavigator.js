@@ -74,10 +74,11 @@ export default function AppNavigator() {
           setAuthenticated(true);
           setAuthChecked(true);
         }
-      }).catch(async () => {
-        await clearTokens();
+      }).catch(async (error) => {
+        const rejected = error?.status === 401 || error?.status === 403;
+        if (rejected) await clearTokens();
         if (mounted) {
-          setAuthenticated(false);
+          setAuthenticated(!rejected);
           setAuthChecked(true);
         }
       });

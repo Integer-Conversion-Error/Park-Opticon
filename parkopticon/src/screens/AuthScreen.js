@@ -16,6 +16,9 @@ export default function AuthScreen({ onAuthenticated, onGuest }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [registering, setRegistering] = useState(false);
+  const [recoveryStage, setRecoveryStage] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  const [resetMfaCode, setResetMfaCode] = useState('');
   const [loading, setLoading] = useState(false);
   const [socialLoading, setSocialLoading] = useState('');
   const [appleAvailable, setAppleAvailable] = useState(false);
@@ -53,6 +56,28 @@ export default function AuthScreen({ onAuthenticated, onGuest }) {
     }
   };
 
+  const submitRecovery = async () => {
+    if (!email.trim()) { showModal('Check your email', 'Enter your email address.'); return; }
+    if (recoveryStage === 'confirm' && (!resetCode.trim() || password.length < 8)) {
+      showModal('Check your details', 'Enter your reset code and a new password with at least 8 characters.');
+      return;
+    }
+    setLoading(true);
+    try {
+      if (recoveryStage === 'request') {
+        await api.requestPasswordReset(email.trim());
+        setRecoveryStage('confirm');
+        showModal('Check your email', 'If your account uses a password, you may receive a reset code. For a social sign-in, recover access with your provider.');
+      } else {
+        await api.confirmPasswordReset({ code: resetCode.trim(), password, ...(resetMfaCode.trim() ? { mfa_code: resetMfaCode.trim() } : {}) });
+        setRecoveryStage(''); setResetCode(''); setResetMfaCode(''); setPassword('');
+        showModal('Password changed', 'Sign in with your new password.');
+      }
+    } catch (error) {
+      showModal('Could not reset password', error.message || 'Please try again.');
+    } finally { setLoading(false); }
+  };
+
   const submitSocial = async (provider) => {
     if (loading || socialLoading) return;
     setSocialLoading(provider);
@@ -79,7 +104,7 @@ export default function AuthScreen({ onAuthenticated, onGuest }) {
         showsVerticalScrollIndicator={false}
       >
         <Text accessibilityRole="header" style={styles.title}>
-          {registering ? 'Create an account' : 'Sign in to Park Opticon'}
+          {recoveryStage ? 'Reset password' : registering ? 'Create an account' : 'Sign in to Park Opticon'}
         </Text>
 
         <View style={styles.card}>
@@ -95,10 +120,19 @@ export default function AuthScreen({ onAuthenticated, onGuest }) {
             leftIcon={<Ionicons name="mail-outline" size={18} color={theme.colors.textMuted} />}
             containerStyle={styles.inputField}
           />
-          <Input
+          {recoveryStage === 'confirm' ? <Input
+            label="Reset code"
+            accessibilityLabel="Reset code"
+            value={resetCode}
+            onChangeText={setResetCode}
+            autoCapitalize="none"
+            autoCorrect={false}
+            containerStyle={styles.inputField}
+          /> : null}
+          {recoveryStage !== 'request' ? <Input
             testID="auth-password-input"
-            label="Password"
-            accessibilityLabel="Password"
+            label={recoveryStage ? 'New password' : 'Password'}
+            accessibilityLabel={recoveryStage ? 'New password' : 'Password'}
             value={password}
             onChangeText={setPassword}
             placeholder={registering ? 'At least 8 characters' : undefined}
@@ -107,17 +141,29 @@ export default function AuthScreen({ onAuthenticated, onGuest }) {
             secureTextEntry
             leftIcon={<Ionicons name="lock-closed-outline" size={18} color={theme.colors.textMuted} />}
             containerStyle={styles.inputField}
-          />
+          /> : null}
+          {recoveryStage === 'confirm' ? <Input
+            label="Authenticator or recovery code (if enabled)"
+            accessibilityLabel="Authenticator or recovery code (if enabled)"
+            value={resetMfaCode}
+            onChangeText={setResetMfaCode}
+            autoCapitalize="characters"
+            secureTextEntry
+            containerStyle={styles.inputField}
+          /> : null}
           <Button
-            title={registering ? 'Create account' : 'Sign in'}
-            onPress={submit}
+            title={recoveryStage === 'request' ? 'Send reset code' : recoveryStage === 'confirm' ? 'Reset password' : registering ? 'Create account' : 'Sign in'}
+            onPress={recoveryStage ? submitRecovery : submit}
             loading={loading}
             disabled={Boolean(socialLoading)}
             fullWidth
             size="large"
             style={styles.submitButton}
           />
-          {showSocialOptions ? (
+          {!recoveryStage && !registering ? <Pressable accessibilityRole="button" onPress={() => { setRecoveryStage('request'); setPassword(''); }} style={styles.switchButton}>
+            <Text style={styles.switchText}>Forgot password?</Text>
+          </Pressable> : null}
+          {!recoveryStage && showSocialOptions ? (
             <>
               <View style={styles.socialDivider} />
               {isGoogleSignInSupported() ? (
@@ -146,9 +192,9 @@ export default function AuthScreen({ onAuthenticated, onGuest }) {
               ) : null}
             </>
           ) : null}
-          <Pressable accessibilityRole="button" onPress={() => setRegistering((value) => !value)} style={styles.switchButton}>
+          <Pressable accessibilityRole="button" onPress={() => recoveryStage ? setRecoveryStage('') : setRegistering((value) => !value)} style={styles.switchButton}>
             <Text style={styles.switchText}>
-              {registering ? 'Back to sign in' : 'Create an account'}
+              {recoveryStage || registering ? 'Back to sign in' : 'Create an account'}
             </Text>
           </Pressable>
         </View>

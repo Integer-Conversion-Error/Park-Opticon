@@ -1,50 +1,63 @@
 import React from 'react';
 import { fireEvent, render, waitFor } from '@testing-library/react-native';
 import SettingsScreen from '../src/screens/SettingsScreen';
-import { api, apiAvailable } from '../src/services/api';
-import { DEFAULT_SETTINGS, loadSettings, saveSettings } from '../src/services/localStore';
+import { DEFAULT_SETTINGS } from '../src/services/localStore';
+import { loadCachedSettingsState, reconcileSettingsState, savePendingSettings } from '../src/services/settingsSync';
 
 jest.mock('@expo/vector-icons', () => ({ Ionicons: () => null }));
 jest.mock('@react-navigation/native', () => ({ useIsFocused: () => true }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 24, left: 0, right: 0 }) }));
-jest.mock('../src/services/api', () => ({
-  apiAvailable: jest.fn(),
-  api: { preferences: jest.fn(), updatePreferences: jest.fn() },
-}));
 jest.mock('../src/services/localStore', () => ({
   DEFAULT_SETTINGS: { notificationsEnabled: true, notificationRadiusMeters: 1000, askAboutEnforcementAfterParking: false, announceOpenSpotAfterUnparking: false },
-  loadSettings: jest.fn(),
-  saveSettings: jest.fn(),
+}));
+jest.mock('../src/services/settingsSync', () => ({
+  loadCachedSettingsState: jest.fn(), reconcileSettingsState: jest.fn(), savePendingSettings: jest.fn(),
 }));
 
 beforeEach(() => {
   jest.clearAllMocks();
-  apiAvailable.mockReturnValue(true);
-  loadSettings.mockResolvedValue(DEFAULT_SETTINGS);
-  saveSettings.mockImplementation(async (value) => value);
-  api.preferences.mockResolvedValue({
-    notifications_enabled: true,
-    notification_radius_meters: 1000,
-    ask_about_enforcement_after_parking: false,
-    announce_open_spot_after_unparking: false,
-  });
-  api.updatePreferences.mockResolvedValue({});
+  loadCachedSettingsState.mockResolvedValue({ settings: DEFAULT_SETTINGS, available: true });
+  reconcileSettingsState.mockResolvedValue({ settings: DEFAULT_SETTINGS, available: true });
+  savePendingSettings.mockImplementation(async (value) => value);
 });
 
-test('a signed-in switch change persists locally and through the API', async () => {
+test('a setting change is saved and queued for reconciliation', async () => {
   const view = await render(<SettingsScreen />);
-  await waitFor(() => expect(api.preferences).toHaveBeenCalled());
+  await waitFor(() => expect(loadCachedSettingsState).toHaveBeenCalled());
   await fireEvent(view.getByTestId('settings-share-open-spot-switch'), 'valueChange', true);
-  await waitFor(() => expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ announceOpenSpotAfterUnparking: true })));
-  expect(api.updatePreferences).toHaveBeenCalledWith(expect.objectContaining({ announce_open_spot_after_unparking: true }));
+  await waitFor(() => expect(savePendingSettings).toHaveBeenCalledWith(expect.objectContaining({ announceOpenSpotAfterUnparking: true })));
 });
 
-test('guest settings persist only on the device', async () => {
-  apiAvailable.mockReturnValue(false);
+test('local values appear even if reconciliation is still waiting for the network', async () => {
+  loadCachedSettingsState.mockResolvedValue({ settings: { ...DEFAULT_SETTINGS, notificationsEnabled: false }, available: true });
+  reconcileSettingsState.mockImplementation(() => new Promise(() => {}));
   const view = await render(<SettingsScreen />);
-  await waitFor(() => expect(loadSettings).toHaveBeenCalled());
+  await waitFor(() => expect(view.getByTestId('settings-notifications-switch').props.value).toBe(false));
+});
+
+test('local storage failures are visible', async () => {
+  savePendingSettings.mockRejectedValue(new Error('disk full'));
+  const view = await render(<SettingsScreen />);
   await fireEvent(view.getByTestId('settings-notifications-switch'), 'valueChange', false);
-  await waitFor(() => expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ notificationsEnabled: false })));
-  expect(api.preferences).not.toHaveBeenCalled();
-  expect(api.updatePreferences).not.toHaveBeenCalled();
+  await waitFor(() => expect(view.getByText('Couldn’t save your settings. Try again.')).toBeTruthy());
+});
+
+test('after saving an early edit, untouched settings refresh from the account', async () => {
+  const refreshed = { ...DEFAULT_SETTINGS, notificationsEnabled: false, announceOpenSpotAfterUnparking: true };
+  reconcileSettingsState.mockResolvedValueOnce({ settings: DEFAULT_SETTINGS, available: true }).mockResolvedValue({ settings: refreshed, available: true });
+  const view = await render(<SettingsScreen />);
+  await waitFor(() => expect(reconcileSettingsState).toHaveBeenCalledTimes(1));
+  await fireEvent(view.getByTestId('settings-share-open-spot-switch'), 'valueChange', true);
+  await waitFor(() => expect(savePendingSettings).toHaveBeenCalledWith({ announceOpenSpotAfterUnparking: true }));
+  await waitFor(() => expect(view.getByTestId('settings-notifications-switch').props.value).toBe(false));
+  expect(view.getByTestId('settings-share-open-spot-switch').props.value).toBe(true);
+});
+
+test('hides unknown account settings when the first fetch fails', async () => {
+  loadCachedSettingsState.mockResolvedValue({ settings: DEFAULT_SETTINGS, available: false });
+  reconcileSettingsState.mockResolvedValue({ settings: DEFAULT_SETTINGS, available: false });
+  const view = await render(<SettingsScreen />);
+  await waitFor(() => expect(view.getByText('Connect to load your settings.')).toBeTruthy());
+  expect(view.queryByTestId('settings-notifications-switch')).toBeNull();
+  expect(view.queryByTestId('settings-alert-radius')).toBeNull();
 });

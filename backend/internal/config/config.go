@@ -19,6 +19,12 @@ type Config struct {
 	Worker   WorkerConfig
 	CORS     CORSConfig
 	Security SecurityConfig
+	Email    EmailConfig
+}
+
+type EmailConfig struct {
+	ResendAPIKey string
+	From         string
 }
 
 type ServerConfig struct {
@@ -110,6 +116,7 @@ type SecurityConfig struct {
 
 func Load() *Config {
 	return &Config{
+		Email: EmailConfig{ResendAPIKey: getEnv("RESEND_API_KEY", ""), From: getEnv("RESEND_FROM", "")},
 		Server: ServerConfig{
 			Port:         getEnv("PORT", "8080"),
 			Env:          getEnv("ENV", "development"),

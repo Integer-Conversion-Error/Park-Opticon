@@ -21,12 +21,12 @@ export const requestLocationPermission = async () => {
   }
 };
 
-export const getFastLocation = async ({ allowStaleFallback = false } = {}) => {
+export const getFastLocation = async ({ allowStaleFallback = false, requiredAccuracy = FAST_LOCATION_REQUIRED_ACCURACY_M, highAccuracy = false } = {}) => {
   await requestLocationPermission();
 
   const lastKnown = await Location.getLastKnownPositionAsync({
     maxAge: FAST_LOCATION_MAX_AGE_MS,
-    requiredAccuracy: FAST_LOCATION_REQUIRED_ACCURACY_M,
+    requiredAccuracy,
   }).catch(() => null);
 
   if (lastKnown?.coords) {
@@ -35,7 +35,7 @@ export const getFastLocation = async ({ allowStaleFallback = false } = {}) => {
 
   try {
     const current = await withTimeout(
-      Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced, mayShowUserSettingsDialog: false }),
+      Location.getCurrentPositionAsync({ accuracy: highAccuracy ? Location.Accuracy.High : Location.Accuracy.Balanced, mayShowUserSettingsDialog: false }),
       CURRENT_LOCATION_TIMEOUT_MS,
     );
     return { ...current, source: 'current' };

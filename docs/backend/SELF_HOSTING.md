@@ -16,6 +16,28 @@ database.
    OAuth values from [social sign-in setup](../setup/SOCIAL_SIGN_IN.md), and a
    narrow `TRUSTED_PROXIES` value for the reverse proxy.
 
+For a host-installed Caddy, copy `backend/Caddyfile.example` into Caddy's
+configuration, set `PARKOPTICON_DOMAIN` in its service environment, point DNS
+at the host, and allow inbound ports 80 and 443. Keep the backend bound to
+loopback. Host connections to the published Docker port reach the container
+from the Docker bridge gateway, not host loopback: production Compose reserves
+`172.30.77.0/24` and trusts only its gateway `172.30.77.1/32` by default.
+If that subnet conflicts, set `PARKOPTICON_SUBNET`, `PARKOPTICON_GATEWAY`, and
+`TRUSTED_PROXIES` to the matching gateway address with `/32`. Verify the actual
+peer address and client IPs in API logs before trusting this setting on your
+Docker installation. Verify the public certificate and
+`https://<domain>/health` before release.
+Follow the server's Caddy installation and renewal procedures; the example is
+not proof that TLS is configured on a deployment.
+
+An existing Compose network keeps its original subnet when its configuration
+changes. During a scheduled maintenance window, take and verify a backup,
+stop the stack with `docker compose --env-file .env.prod -f
+docker-compose.prod.yml down` (do not add `--volumes`), then start it again so
+Compose creates the configured network. The PostgreSQL data is a host bind
+mount; verify that it and the backup exist before stopping the stack. Confirm
+the new gateway and client IP logging before reopening public traffic.
+
 The bundled database is not published to the host. It uses
 `DB_SSLMODE=disable` only on the private same-host Compose network, with an
 explicit `DB_ALLOW_INSECURE_LOCAL=true` opt-in. For a remote database, set
@@ -129,3 +151,33 @@ transactionally before accepting application traffic.
   Postgres container UID/GID, and mode `0700`.
 - Keep `.env.prod` mode `0600`, and use a deployment secret store when one is
   available. Docker-capable host users can otherwise read container secrets.
+
+## Monitoring and release checks
+
+Install `backend/systemd/parkopticon-health.service` and `.timer` under
+`/etc/systemd/system/`. Create `/etc/parkopticon/health.env` (mode `0600`):
+
+```dotenv
+HEALTH_URL=https://api.example.com/health
+MAX_QUEUE_AGE_SECONDS=300
+# Optional executable that sends its arguments to your alerting service.
+ALERT_HOOK=/usr/local/libexec/parkopticon-alert
+```
+
+Omit `ALERT_HOOK` until an operator-provided executable exists. It receives
+plain-text failure messages as separate arguments and must not log secrets.
+Enable the timer with `systemctl daemon-reload` and
+`systemctl enable --now parkopticon-health.timer`. Run the service once and
+inspect its journal. The check fails on HTTPS health failure, a stopped worker,
+ready work or abandoned leases older than the threshold, or delivery failures
+in the last hour. Monitor failed systemd units externally too: a stopped host or
+failed hook cannot send its own alert. Configure database disk, connections,
+backup freshness and host availability alerts in the external monitoring system.
+
+Before public use, record evidence for: TLS and DNS; secret storage and proxy
+trust; a recent encrypted off-host backup and successful isolated restore; API
+and worker checks; and the Android/iOS live-provider flow in
+[issue #1](https://github.com/Integer-Conversion-Error/Park-Opticon/issues/1).
+Test password-reset email using the configured Resend domain and an isolated
+test account. Configurations and scripts in this repository do not establish
+that these checks have passed on a real deployment.

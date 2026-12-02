@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -17,9 +18,10 @@ import (
 )
 
 type AuthHandler struct {
-	db   *sqlx.DB
-	cfg  *config.Config
-	oidc identityVerifier
+	db          *sqlx.DB
+	cfg         *config.Config
+	oidc        identityVerifier
+	emailSender resetEmailSender
 }
 
 // identityVerifier keeps provider I/O behind a small seam for contract tests.
@@ -31,8 +33,9 @@ type identityVerifier interface {
 
 func NewAuthHandler(db *sqlx.DB, cfg *config.Config) *AuthHandler {
 	return &AuthHandler{
-		db:  db,
-		cfg: cfg,
+		db:          db,
+		cfg:         cfg,
+		emailSender: &resendEmailSender{apiKey: cfg.Email.ResendAPIKey, from: cfg.Email.From},
 		oidc: auth.NewOIDCVerifier(
 			cfg.OAuth.GoogleClientIDs,
 			cfg.OAuth.AppleClientIDs,
@@ -124,7 +127,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		          enforcement_alerts_enabled, parking_radius_miles,
 		          notification_radius_meters, ask_about_enforcement_after_parking,
 		          announce_open_spot_after_unparking, email_verified,
-		          is_active, is_admin, mfa_enabled, created_at, updated_at
+		          is_active, is_admin, auth_version, mfa_enabled, created_at, updated_at
 	`
 	err = h.db.QueryRowxContext(c.Request.Context(), query, req.Email, hashedPassword, req.Username, req.FullName).StructScan(user)
 	if err != nil {
@@ -139,7 +142,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	// Generate tokens
 	accessToken, err := auth.GenerateAccessToken(
 		user.ID, user.Email, user.Username, user.IsAdmin,
-		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry,
+		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry, user.AuthVersion,
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate access token"})
@@ -153,7 +156,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	}
 
 	// Store refresh token in database
-	if err = h.storeRefreshSession(c, user.ID, refreshToken); err != nil {
+	if err = h.storeRefreshSession(c, user.ID, refreshToken, user.AuthVersion); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store session"})
 		return
 	}
@@ -181,7 +184,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		       notifications_enabled, enforcement_alerts_enabled, parking_radius_miles,
 		       notification_radius_meters, ask_about_enforcement_after_parking,
 		       announce_open_spot_after_unparking,
-		       email_verified, is_active, is_admin, mfa_enabled, created_at, updated_at
+		       email_verified, is_active, is_admin, auth_version, mfa_enabled, created_at, updated_at
 		FROM users WHERE email = $1
 	`
 	err := h.db.GetContext(c.Request.Context(), &user, query, req.Email)
@@ -203,7 +206,8 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	}
 	if auth.NeedsPasswordRehash(*user.Password) {
 		if upgraded, hashErr := auth.HashPassword(req.Password); hashErr == nil {
-			_, _ = h.db.ExecContext(c.Request.Context(), `UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`, upgraded, user.ID)
+			// Do not overwrite a password reset that raced this login.
+			_, _ = h.db.ExecContext(c.Request.Context(), `UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND password_hash = $3 AND auth_version = $4`, upgraded, user.ID, *user.Password, user.AuthVersion)
 		}
 	}
 
@@ -216,7 +220,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	// Generate tokens
 	accessToken, err := auth.GenerateAccessToken(
 		user.ID, user.Email, user.Username, user.IsAdmin,
-		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry,
+		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry, user.AuthVersion,
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate access token"})
@@ -230,7 +234,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	}
 
 	// Store refresh token
-	if err = h.storeRefreshSession(c, user.ID, refreshToken); err != nil {
+	if err = h.storeRefreshSession(c, user.ID, refreshToken, user.AuthVersion); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store session"})
 		return
 	}
@@ -361,16 +365,31 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 	}
 	defer tx.Rollback()
 
+	// Account-wide revocation and deletion lock the user before touching
+	// sessions. Use the same order so a concurrent refresh cannot deadlock
+	// while a session is being revoked or removed.
+	var activeUser uuid.UUID
+	err = tx.GetContext(c.Request.Context(), &activeUser, `SELECT id FROM users WHERE id = $1 AND is_active = true FOR UPDATE`, claims.UserID)
+	if err == sql.ErrNoRows {
+		Error(c, http.StatusUnauthorized, "refresh_invalid", "Invalid or expired refresh token")
+		return
+	}
+	if err != nil {
+		Error(c, http.StatusInternalServerError, "refresh_failed", "Unable to load refresh session")
+		return
+	}
+
 	var session struct {
 		ID            uuid.UUID `db:"id"`
 		UserID        uuid.UUID `db:"user_id"`
 		Email         string    `db:"email"`
 		Username      string    `db:"username"`
 		IsAdmin       bool      `db:"is_admin"`
+		AuthVersion   int64     `db:"auth_version"`
 		TokenFamilyID uuid.UUID `db:"token_family_id"`
 	}
 	err = tx.GetContext(c.Request.Context(), &session, `
-		SELECT s.id, s.user_id, s.token_family_id, u.email, u.username, u.is_admin
+		SELECT s.id, s.user_id, s.token_family_id, u.email, u.username, u.is_admin, u.auth_version
 		FROM user_sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.user_id = $1
@@ -378,7 +397,7 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 		  AND s.revoked_at IS NULL
 		  AND s.expires_at > CURRENT_TIMESTAMP
 		  AND u.is_active = true
-		FOR UPDATE
+		FOR UPDATE OF s
 	`, claims.UserID, auth.HashToken(req.RefreshToken))
 	if err == sql.ErrNoRows {
 		// A previously rotated token is a reuse signal. Revoke its entire
@@ -403,7 +422,7 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 
 	accessToken, err := auth.GenerateAccessToken(
 		session.UserID, session.Email, session.Username, session.IsAdmin,
-		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry,
+		h.cfg.JWT.Secret, h.cfg.JWT.AccessExpiry, session.AuthVersion,
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate access token"})
@@ -473,14 +492,29 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-func (h *AuthHandler) storeRefreshSession(c *gin.Context, userID uuid.UUID, refreshToken string) error {
-	_, err := h.db.ExecContext(c.Request.Context(), `
+func (h *AuthHandler) storeRefreshSession(c *gin.Context, userID uuid.UUID, refreshToken string, expectedVersion int64) error {
+	tx, err := h.db.BeginTxx(c.Request.Context(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var version int64
+	if err = tx.GetContext(c.Request.Context(), &version, `SELECT auth_version FROM users WHERE id = $1 AND is_active = true FOR UPDATE`, userID); err != nil {
+		return err
+	}
+	if version != expectedVersion {
+		return errors.New("account session changed during sign-in")
+	}
+	_, err = tx.ExecContext(c.Request.Context(), `
 		INSERT INTO user_sessions (
 			user_id, refresh_token_hash, token_family_id, expires_at, ip_address, device_info
 		)
 		VALUES ($1, $2, gen_random_uuid(), $3, $4, $5)
 	`, userID, auth.HashToken(refreshToken), time.Now().UTC().Add(h.cfg.JWT.RefreshExpiry), c.ClientIP(), c.Request.UserAgent())
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (h *AuthHandler) UpdatePushToken(c *gin.Context) {
@@ -507,6 +541,23 @@ func (h *AuthHandler) UpdatePushToken(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
+
+	// Deletion and sign-out-everywhere take this lock before modifying device
+	// rows; take it before registering or disabling a device as well.
+	var authVersion int64
+	err = tx.GetContext(c.Request.Context(), &authVersion, `SELECT auth_version FROM users WHERE id = $1 AND is_active = true FOR UPDATE`, userID)
+	if err == sql.ErrNoRows {
+		Error(c, http.StatusUnauthorized, "account_inactive", "Invalid or expired token")
+		return
+	}
+	if err != nil {
+		Error(c, http.StatusInternalServerError, "push_token_unavailable", "Unable to update push token")
+		return
+	}
+	if issuedVersion, ok := c.Get("auth_version"); ok && issuedVersion != authVersion {
+		Error(c, http.StatusUnauthorized, "session_revoked", "Invalid or expired token")
+		return
+	}
 
 	if pushToken == "" {
 		if _, err = tx.ExecContext(c.Request.Context(), `

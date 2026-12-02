@@ -50,16 +50,17 @@ func AuthMiddleware(cfg *config.Config, dbs ...*sqlx.DB) gin.HandlerFunc {
 		}
 
 		var account struct {
-			IsActive   bool `db:"is_active"`
-			IsAdmin    bool `db:"is_admin"`
-			MFAEnabled bool `db:"mfa_enabled"`
+			IsActive    bool  `db:"is_active"`
+			IsAdmin     bool  `db:"is_admin"`
+			MFAEnabled  bool  `db:"mfa_enabled"`
+			AuthVersion int64 `db:"auth_version"`
 		}
 		err = dbs[0].GetContext(c.Request.Context(), &account, `
-			SELECT is_active, is_admin, COALESCE(mfa_enabled, false) AS mfa_enabled
+			SELECT is_active, is_admin, COALESCE(mfa_enabled, false) AS mfa_enabled, auth_version
 			FROM users
 			WHERE id = $1
 		`, claims.UserID)
-		if err == sql.ErrNoRows || !account.IsActive {
+		if err == sql.ErrNoRows {
 			Error(c, http.StatusUnauthorized, "account_inactive", "Invalid or expired token")
 			c.Abort()
 			return
@@ -69,6 +70,12 @@ func AuthMiddleware(cfg *config.Config, dbs ...*sqlx.DB) gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		if !account.IsActive || claims.AuthVersion != account.AuthVersion {
+			Error(c, http.StatusUnauthorized, "session_revoked", "Invalid or expired token")
+			c.Abort()
+			return
+		}
+		c.Set("auth_version", claims.AuthVersion)
 		c.Set("is_admin", account.IsAdmin)
 		c.Set("mfa_enabled", account.MFAEnabled)
 		c.Set("live_auth", true)

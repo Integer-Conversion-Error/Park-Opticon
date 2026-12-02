@@ -8,6 +8,7 @@ export const REPORTS_KEY = 'parkopticon.reports.v2';
 export const SETTINGS_KEY = 'parkopticon.settings.v1';
 export const PARKING_SPOT_STALE_AFTER_MS = 5 * 60 * 1000;
 export const PARKING_SPOT_EXPIRES_AFTER_MS = 15 * 60 * 1000;
+export const ENFORCEMENT_EXPIRES_AFTER_MS = 2 * 60 * 60 * 1000;
 
 export const DEFAULT_SETTINGS = {
   notificationsEnabled: true,
@@ -88,8 +89,14 @@ export const getParkingSpotStatus = (report, now = Date.now()) => {
   return 'active';
 };
 
-export const isReportVisible = (report, now = Date.now()) =>
-  report.active !== false && getParkingSpotStatus(report, now) !== 'expired';
+export const isReportVisible = (report, now = Date.now()) => {
+  if (report.active === false) return false;
+  if (report.type === 'parking') return getParkingSpotStatus(report, now) !== 'expired';
+  const createdAt = new Date(report.createdAt).getTime();
+  const explicitExpiry = report.expiresAt ? new Date(report.expiresAt).getTime() : Infinity;
+  // Reject malformed dates rather than retaining an undated warning forever.
+  return Number.isFinite(createdAt) && now < Math.min(createdAt + ENFORCEMENT_EXPIRES_AFTER_MS, explicitExpiry);
+};
 
 export const loadReports = async () => {
   const reports = parseStoredJson(await AsyncStorage.getItem(REPORTS_KEY), []);

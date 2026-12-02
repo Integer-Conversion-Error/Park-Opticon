@@ -6,21 +6,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jmoiron/sqlx"
+	_ "github.com/lib/pq"
 	"github.com/solace-esadnkaya/parkopticon-backend/internal/config"
 )
-
-func TestRequestRateLimiter(t *testing.T) {
-	limiter := newRequestRateLimiter(10)
-	if allowed, _ := limiter.allow("ip:auth", 2, time.Minute); !allowed {
-		t.Fatal("first request should be allowed")
-	}
-	if allowed, _ := limiter.allow("ip:auth", 2, time.Minute); !allowed {
-		t.Fatal("second request should be allowed")
-	}
-	if allowed, retry := limiter.allow("ip:auth", 2, time.Minute); allowed || retry <= 0 {
-		t.Fatal("third request should be rate limited")
-	}
-}
 
 func TestRateLimitClassifiesAuthAndAdmin(t *testing.T) {
 	cfg := config.Load()
@@ -35,5 +24,25 @@ func TestRateLimitClassifiesAuthAndAdmin(t *testing.T) {
 	limit, window = rateLimitForRequest(ctx, cfg)
 	if limit != cfg.Security.AdminRequestsPerMinute || window != time.Minute {
 		t.Fatalf("unexpected admin limit: %d %v", limit, window)
+	}
+}
+
+func TestRateLimiterFailsClosedWhenDatabaseUnavailable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, err := sqlx.Open("postgres", "postgres://localhost/unused?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	router := gin.New()
+	router.Use(RequestSecurity(config.Load(), db))
+	router.GET("/api/v1/test", func(c *gin.Context) { c.Status(200) })
+	router.GET("/health", func(c *gin.Context) { c.Status(200) })
+	for path, want := range map[string]int{"/api/v1/test": 503, "/health": 200} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest("GET", path, nil))
+		if response.Code != want {
+			t.Fatalf("%s: got %d, want %d", path, response.Code, want)
+		}
 	}
 }

@@ -84,6 +84,7 @@ curl -X POST http://localhost:8080/api/v1/enforcement-alerts \
   -d '{
     "latitude": 37.7749,
     "longitude": -122.4194,
+    "accuracy_meters": 5,
     "enforcement_type": "ticketing",
     "severity": "high",
     "description": "Test report"

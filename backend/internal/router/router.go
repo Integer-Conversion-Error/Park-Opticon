@@ -16,7 +16,7 @@ func Setup(db *sqlx.DB, cfg *config.Config) *gin.Engine {
 	gin.EnableJsonDecoderDisallowUnknownFields()
 	gin.EnableJsonDecoderUseNumber()
 	r := gin.New()
-	r.Use(gin.Recovery(), middleware.RequestSecurity(cfg), middleware.RequestLogger())
+	r.Use(gin.Recovery(), middleware.RequestSecurity(cfg, db), middleware.RequestLogger())
 	// Do not trust forwarded client-IP headers unless a deployment explicitly
 	// configures trusted proxy addresses.
 	if err := r.SetTrustedProxies(cfg.Security.TrustedProxies); err != nil {
@@ -61,6 +61,8 @@ func Setup(db *sqlx.DB, cfg *config.Config) *gin.Engine {
 			auth.POST("/register", authHandler.Register)
 			auth.POST("/login", authHandler.Login)
 			auth.POST("/refresh", authHandler.Refresh)
+			auth.POST("/password-reset/request", authHandler.RequestPasswordReset)
+			auth.POST("/password-reset/confirm", authHandler.ConfirmPasswordReset)
 			auth.POST("/oauth/challenge", authHandler.CreateOAuthChallenge)
 			auth.POST("/oauth/sign-in", authHandler.OAuthSignIn)
 		}
@@ -71,9 +73,11 @@ func Setup(db *sqlx.DB, cfg *config.Config) *gin.Engine {
 		{
 			// User profile
 			protected.GET("/profile", authHandler.GetProfile)
+			protected.DELETE("/profile", authHandler.DeleteAccount)
 			protected.GET("/profile/community-impact", authHandler.GetCommunityImpact)
 			protected.PATCH("/profile/push-token", authHandler.UpdatePushToken)
 			protected.POST("/auth/logout", authHandler.Logout)
+			protected.POST("/auth/logout-all", authHandler.LogoutAll)
 			protected.GET("/auth/identities", authHandler.ListOAuthIdentities)
 			protected.POST("/auth/reauthenticate", authHandler.ReauthenticateForOAuthLink)
 			protected.POST("/auth/identities", authHandler.LinkOAuthIdentity)
@@ -131,6 +135,9 @@ func Setup(db *sqlx.DB, cfg *config.Config) *gin.Engine {
 			{
 				// Users
 				admin.GET("/users", adminHandler.GetAllUsers)
+				admin.GET("/dashboard", adminHandler.GetDashboardStats)
+				admin.GET("/flagged-reports", adminHandler.GetFlaggedReports)
+				admin.POST("/flagged-reports/:kind/:id/resolve", adminHandler.ResolveFlaggedReport)
 
 				// Parking spots
 				admin.GET("/parking-spots", adminHandler.GetAllParkingSpots)

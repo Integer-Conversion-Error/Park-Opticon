@@ -200,9 +200,11 @@ func TestDriverRoutesIntegration(t *testing.T) {
 	t.Run("enforcement and verification", func(t *testing.T) {
 		bad := map[string]any{"latitude": 43.642567, "longitude": -79.387054, "accuracy_meters": 80, "enforcement_type": "chalking"}
 		api.call("POST", "/api/v1/enforcement-alerts", secondToken, bad, http.StatusBadRequest)
+		api.call("POST", "/api/v1/enforcement-alerts", secondToken, map[string]any{"latitude": 43.642567, "longitude": -79.387054, "enforcement_type": "chalking"}, http.StatusBadRequest)
+		api.call("POST", "/api/v1/enforcement-alerts", secondToken, map[string]any{"latitude": 43.642567, "longitude": -79.387054, "accuracy_meters": -1, "enforcement_type": "chalking"}, http.StatusBadRequest)
 		api.call("POST", "/api/v1/enforcement-alerts", secondToken, map[string]any{"latitude": 43.642567, "longitude": -79.387054, "enforcement_type": "unknown"}, http.StatusBadRequest)
 		alert := api.call("POST", "/api/v1/enforcement-alerts", secondToken, map[string]any{
-			"latitude": 43.642567, "longitude": -79.387054, "accuracy_meters": 5, "enforcement_type": "chalking",
+			"latitude": 43.642567, "longitude": -79.387054, "accuracy_meters": 50, "enforcement_type": "chalking",
 		}, http.StatusCreated)
 		alertID := stringField(t, alert, "id")
 		t.Cleanup(func() {
